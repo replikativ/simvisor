@@ -85,8 +85,8 @@ func setSaveOpts(o *controlapi.SaveOpts, saveOpts *state.SaveOpts) error {
 	if len(o.SplitFSCheckpointPaths) > 0 && o.UseCheckpointGofer {
 		return fmt.Errorf("split filesystem checkpoint is not supported with checkpoint gofer")
 	}
-	if o.Incremental && (o.UseCheckpointGofer || !o.HavePagesFile) {
-		return fmt.Errorf("an incremental checkpoint needs a local pages file")
+	if (o.Incremental || o.Rebase) && (o.UseCheckpointGofer || !o.HavePagesFile) {
+		return fmt.Errorf("incremental checkpoints, and continuing from a checkpoint, need a local pages file")
 	}
 	if o.UseCheckpointGofer {
 		return setSaveOptsForCheckpointGofer(o, saveOpts)
@@ -98,6 +98,9 @@ func setSaveOptsForLocalCheckpointFiles(o *controlapi.SaveOpts, saveOpts *state.
 	wantFiles := 1
 	if o.HavePagesFile {
 		wantFiles += 2
+	}
+	if o.Rebase {
+		wantFiles++
 	}
 	fsFilesStart := wantFiles
 	// Each filesystem checkpoint bundle comprises 4 files:
@@ -131,6 +134,12 @@ func setSaveOptsForLocalCheckpointFiles(o *controlapi.SaveOpts, saveOpts *state.
 			return err
 		}
 		saveOpts.PagesFile = stateio.NewPagesFileFDWriterDefault(int32(pagesFileFD))
+
+		if o.Rebase {
+			if saveOpts.RebaseFile, err = o.ReleaseFD(3); err != nil {
+				return err
+			}
+		}
 	}
 
 	if len(o.SplitFSCheckpointPaths) > 0 {

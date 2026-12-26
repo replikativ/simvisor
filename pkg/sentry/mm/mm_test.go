@@ -16,8 +16,10 @@ package mm
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -1446,5 +1448,164 @@ func TestGetByteSlicePtrZeroed(t *testing.T) {
 			}
 		}
 		putByteSlicePtr(s)
+	}
+}
+
+// checkPMAPerms checks that no pma allows more than the vmas that it is for.
+func checkPMAPerms(t *testing.T, mm *MemoryManager) {
+	t.Helper()
+	mm.mappingMu.RLock()
+	defer mm.mappingMu.RUnlock()
+	mm.activeMu.RLock()
+	defer mm.activeMu.RUnlock()
+	for vseg := mm.vmas.FirstSegment(); vseg.Ok(); vseg = vseg.NextSegment() {
+		for pseg := mm.pmas.LowerBoundSegment(vseg.Start()); pseg.Ok() && pseg.Start() < vseg.End(); pseg = pseg.NextSegment() {
+			if got, limit := pseg.ValuePtr().effectivePerms, vseg.ValuePtr().effectivePerms; !limit.SupersetOf(got) {
+				t.Errorf("pma %v allows %v in vma %v that allows %v", pseg.Range(), got, vseg.Range(), limit)
+			}
+		}
+	}
+}
+
+// TestUnloadedPages tests changing memory that was not loaded from a checkpoint,
+// and is copy-on-write in order to track changes.
+func TestUnloadedPages(t *testing.T) {
+	const size = 2 * hostarch.HugePageSize
+	readOnly := 1<<20 + 5*pageSizeAddr // offset of a read-only mapping
+	ctx := contexttest.Context(t)
+
+	src := newTestMemoryFile(t)
+	fr, err := src.Allocate(size, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("Allocate got err %v want nil", err)
+	}
+	if _, err := unix.Pwrite(src.FD(), bytes.Repeat([]byte{1}, size), int64(fr.Start)); err != nil {
+		t.Fatalf("Pwrite got err %v want nil", err)
+	}
+	name := filepath.Join(t.TempDir(), "pages.img")
+	open := func() int32 {
+		fd, err := unix.Open(name, unix.O_CREAT|unix.O_RDWR, 0644)
+		if err != nil {
+			t.Fatalf("Open got err %v want nil", err)
+		}
+		return int32(fd)
+	}
+	var metadata bytes.Buffer
+	saveDone := make(chan error, 1)
+	apfs, err := pgalloc.StartAsyncPagesFileSave(stateio.NewPagesFileFDWriterDefault(open()), func(err error) { saveDone <- err })
+	if err != nil {
+		t.Fatalf("StartAsyncPagesFileSave got err %v want nil", err)
+	}
+	if err := src.SaveTo(ctx, &metadata, &pgalloc.SaveOpts{PagesFile: apfs}); err != nil {
+		t.Fatalf("SaveTo got err %v want nil", err)
+	}
+	apfs.MemoryFilesDone()
+	if err := <-saveDone; err != nil {
+		t.Fatalf("async page save got err %v want nil", err)
+	}
+
+	restore := func(t *testing.T) (*MemoryManager, hostarch.Addr) {
+		mf := newTestMemoryFile(t)
+		apfl, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewPagesFileFDReaderDefault(open(), 1), func(error) {}, nil, pgalloc.AsyncPagesFileLoadOpts{OnDemand: true})
+		if err != nil {
+			t.Fatalf("StartAsyncPagesFileLoad got err %v want nil", err)
+		}
+		if err := mf.LoadFrom(ctx, bytes.NewReader(metadata.Bytes()), &pgalloc.LoadOpts{PagesFile: apfl}); err != nil {
+			t.Fatalf("LoadFrom got err %v want nil", err)
+		}
+		apfl.MemoryFilesDone()
+		mm := testMemoryManager(ctx, t)
+		mm.mf = mf // mm has no mappings yet.
+		t.Cleanup(func() { mm.DecUsers(ctx) })
+		addr, err := mm.MMap(ctx, memmap.MMapOpts{
+			Addr:     0x40000000,
+			Fixed:    true,
+			Length:   size,
+			Private:  true,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.AnyAccess,
+		})
+		if err != nil {
+			t.Fatalf("MMap got err %v want nil", err)
+		}
+		if err := mm.MProtect(addr+readOnly, size-uint64(readOnly), hostarch.Read, false); err != nil {
+			t.Fatalf("MProtect got err %v want nil", err)
+		}
+		mm.activeMu.Lock()
+		for _, p := range []struct {
+			ar    hostarch.AddrRange
+			perms hostarch.AccessType
+		}{
+			{hostarch.AddrRange{addr, addr + readOnly}, hostarch.ReadWrite},
+			{hostarch.AddrRange{addr + readOnly, addr + size}, hostarch.Read},
+		} {
+			mm.pmas.Insert(mm.pmas.FindGap(p.ar.Start), p.ar, pma{
+				file:           mf,
+				off:            fr.Start + uint64(p.ar.Start-addr),
+				translatePerms: hostarch.AnyAccess,
+				effectivePerms: p.perms,
+				maxPerms:       hostarch.AnyAccess,
+				private:        true,
+				huge:           true,
+			})
+			mm.addRSSLocked(p.ar)
+		}
+		mm.activeMu.Unlock()
+		mm.TrackWrites()
+		return mm, addr
+	}
+	check := func(t *testing.T, mm *MemoryManager, addr hostarch.Addr, changed hostarch.AddrRange, want byte) {
+		t.Helper()
+		got := make([]byte, size)
+		if _, err := mm.CopyIn(ctx, addr, got, usermem.IOOpts{}); err != nil {
+			t.Fatalf("CopyIn got err %v want nil", err)
+		}
+		for off := uint64(0); off < size; off += pageSize {
+			wantByte := byte(1)
+			if changed.Contains(addr + hostarch.Addr(off)) {
+				wantByte = want
+			}
+			if got[off] != wantByte {
+				t.Fatalf("offset %#x: got %d, want %d", off, got[off], wantByte)
+			}
+		}
+		checkPMAPerms(t, mm)
+	}
+
+	for _, load := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Write/loaded=%t", load), func(t *testing.T) {
+			mm, addr := restore(t)
+			if load {
+				if _, err := mm.CopyIn(ctx, addr, make([]byte, size), usermem.IOOpts{}); err != nil {
+					t.Fatalf("CopyIn got err %v want nil", err)
+				}
+			}
+			last := hostarch.AddrRange{addr + readOnly - pageSizeAddr, addr + readOnly}
+			if _, err := mm.CopyOut(ctx, last.Start, bytes.Repeat([]byte{2}, pageSizeInt), usermem.IOOpts{}); err != nil {
+				t.Fatalf("CopyOut got err %v want nil", err)
+			}
+			check(t, mm, addr, last, 2)
+			if _, err := mm.CopyOut(ctx, last.End, []byte{2}, usermem.IOOpts{}); err == nil {
+				t.Errorf("CopyOut allowed writing to a read-only mapping")
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name       string
+		start, end hostarch.Addr
+	}{
+		{"SmallRange", 3 * pageSizeAddr, 7 * pageSizeAddr},
+		{"AcrossMappings", readOnly - 2*pageSizeAddr, readOnly + 3*pageSizeAddr},
+		{"AcrossHugePages", hostarch.HugePageSize - 2*pageSizeAddr, hostarch.HugePageSize + 2*pageSizeAddr},
+		{"WholeHugePage", pageSizeAddr, size},
+	} {
+		t.Run("Decommit/"+tc.name, func(t *testing.T) {
+			mm, addr := restore(t)
+			changed := hostarch.AddrRange{addr + tc.start, addr + tc.end}
+			if err := mm.Decommit(changed.Start, uint64(changed.Length())); err != nil {
+				t.Fatalf("Decommit got err %v want nil", err)
+			}
+			check(t, mm, addr, changed, 0)
+		})
 	}
 }

@@ -420,7 +420,28 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 				}
 
 			case pseg.Ok() && pseg.Start() < vsegAR.End:
+				if (at.Write || forPin) && pseg.ValuePtr().needCOW && !vseg.Range().IsSupersetOf(pseg.Range()) {
+					// Copy-on-write pmas of different vmas may have been
+					// merged since they are equally not writable, but become
+					// different here.
+					pseg = mm.pmas.Isolate(pseg, vseg.Range())
+					pstart = pmaIterator{} // iterators invalidated
+				}
 				oldpma := pseg.ValuePtr()
+				takesOwnership := (at.Write || forPin) && oldpma.needCOW && oldpma.private
+				if takesOwnership && mm.mf.TracksChanges() {
+					// isPMACopyOnWriteLocked() may mark all of the pma as
+					// changed, so limit it as when copying.
+					ownAR := pseg.Range().Intersect(copyOnWriteRange(vma, ar))
+					if reqAR := ownAR.Intersect(ar); reqAR.Length() != 0 {
+						ownAR = ownAR.Intersect(alignedTo(ar, mm.mf.WriteUnit(pseg.fileRangeOf(reqAR))))
+					}
+					if ownAR != pseg.Range() {
+						pseg = mm.pmas.Isolate(pseg, ownAR)
+						pstart = pmaIterator{} // iterators invalidated
+						oldpma = pseg.ValuePtr()
+					}
+				}
 				if (at.Write || forPin) && mm.isPMACopyOnWriteLocked(vseg, pseg) {
 					// Break copy-on-write by copying.
 					if checkInvariants {
@@ -428,42 +449,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 							panic(fmt.Sprintf("pma %v needs to be copied for writing, but is not readable: %v", pseg.Range(), oldpma))
 						}
 					}
-					var copyAR hostarch.AddrRange
-					if vma.effectivePerms.Execute {
-						// The majority of copy-on-write breaks on executable
-						// pages come from:
-						//
-						//	- The ELF loader, which must zero out bytes on the
-						//		last page of each segment after the end of the
-						//		segment.
-						//
-						//	- gdb's use of ptrace to insert breakpoints.
-						//
-						// Neither of these cases has enough spatial locality
-						// to benefit from copying nearby pages, so if the vma
-						// is executable, only copy the pages required.
-						copyAR = pseg.Range().Intersect(ar)
-					} else if vma.growsDown || vma.isStack {
-						// In most cases, the new process will not use most of
-						// its stack before exiting or invoking execve(); it is
-						// especially unlikely to return very far down its call
-						// stack, since async-signal-safety concerns in
-						// multithreaded programs prevent the new process from
-						// being able to do much. So only copy up to one page
-						// before and after the pages required.
-						stackMaskAR := ar
-						if newStart := stackMaskAR.Start - hostarch.Addr(hostarch.PageSize); newStart < stackMaskAR.Start {
-							stackMaskAR.Start = newStart
-						}
-						if newEnd := stackMaskAR.End + hostarch.Addr(hostarch.PageSize); newEnd > stackMaskAR.End {
-							stackMaskAR.End = newEnd
-						}
-						copyAR = pseg.Range().Intersect(stackMaskAR)
-					} else {
-						// Hugepage-align the range to be copied, for the same
-						// reasons as for private anonymous allocations.
-						copyAR = pseg.Range().Intersect(hugeMaskAR)
-					}
+					copyAR := pseg.Range().Intersect(copyOnWriteRange(vma, ar)) // unchanged if isolated above
 					// Get internal mappings from the pma to copy from.
 					ims, err := pseg.getInternalMappingsLocked(copyAR)
 					if err != nil {
@@ -595,6 +581,21 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					}
 				} else {
 					// We have a usable pma; continue.
+					if takesOwnership {
+						// The pma may be mergeable with its neighbors now.
+						if prev := pseg.PrevSegment(); prev.Ok() {
+							if merged := mm.pmas.Merge(prev, pseg); merged.Ok() {
+								pseg = merged
+								pstart = pmaIterator{} // iterators invalidated
+							}
+						}
+						if next := pseg.NextSegment(); next.Ok() {
+							if merged := mm.pmas.Merge(pseg, next); merged.Ok() {
+								pseg = merged
+								pstart = pmaIterator{} // iterators invalidated
+							}
+						}
+					}
 					pseg, pgap = pseg.NextNonEmpty()
 				}
 
@@ -611,6 +612,54 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 		}
 		vseg = vseg.NextSegment()
 	}
+}
+
+// copyOnWriteRange returns the range in which copy-on-write is broken when ar
+// is written to.
+func copyOnWriteRange(vma *vma, ar hostarch.AddrRange) hostarch.AddrRange {
+	switch {
+	case vma.effectivePerms.Execute:
+		// The majority of copy-on-write breaks on executable pages come from:
+		//
+		//	- The ELF loader, which must zero out bytes on the last page of
+		//		each segment after the end of the segment.
+		//
+		//	- gdb's use of ptrace to insert breakpoints.
+		//
+		// Neither of these cases has enough spatial locality to benefit from
+		// copying nearby pages, so if the vma is executable, only copy the
+		// pages required.
+		return ar
+	case vma.growsDown || vma.isStack:
+		// In most cases, the new process will not use most of its stack before
+		// exiting or invoking execve(); it is especially unlikely to return
+		// very far down its call stack, since async-signal-safety concerns in
+		// multithreaded programs prevent the new process from being able to do
+		// much. So only copy up to one page before and after the pages
+		// required.
+		if newStart := ar.Start - hostarch.Addr(hostarch.PageSize); newStart < ar.Start {
+			ar.Start = newStart
+		}
+		if newEnd := ar.End + hostarch.Addr(hostarch.PageSize); newEnd > ar.End {
+			ar.End = newEnd
+		}
+		return ar
+	default:
+		// Hugepage-align the range to be copied, for the same reasons as for
+		// private anonymous allocations.
+		return hugepageAligned(ar)
+	}
+}
+
+// alignedTo returns the smallest range that includes ar and is aligned to unit,
+// a power of two, or ends at ar.End if there is none.
+func alignedTo(ar hostarch.AddrRange, unit uint64) hostarch.AddrRange {
+	mask := hostarch.Addr(unit - 1)
+	aligned := hostarch.AddrRange{ar.Start &^ mask, ar.End}
+	if end := (ar.End + mask) &^ mask; end >= ar.End {
+		aligned.End = end
+	}
+	return aligned
 }
 
 func hugepageAligned(ar hostarch.AddrRange) hostarch.AddrRange {
@@ -649,7 +698,7 @@ func (mm *MemoryManager) isPMACopyOnWriteLocked(vseg vmaIterator, pseg pmaIterat
 	// ownership of it instead of copying. If we do hold the only reference,
 	// additional references can only be taken by mm.Fork(), which is excluded
 	// by mm.activeMu, so this isn't racy.
-	if mm.mf.HasUniqueRef(pseg.fileRange()) {
+	if mm.mf.OwnForWrite(pseg.fileRange()) {
 		pma.needCOW = false
 		// pma.private => pma.translatePerms == hostarch.AnyAccess
 		vma := vseg.ValuePtr()

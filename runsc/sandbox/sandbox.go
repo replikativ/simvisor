@@ -858,6 +858,31 @@ func openCheckpointFile(dirFD int, dir, name string, flags int) (*os.File, error
 	return os.NewFile(uintptr(fd), filepath.Join(dir, name)), nil
 }
 
+// reopenPagesFile opens pf, the pages file of a new checkpoint in dir, for
+// reading. The sandbox keeps the returned file, but must not be able to change
+// it, as for restores.
+func reopenPagesFile(dir string, pf *os.File) (*os.File, error) {
+	dirFD, err := openRestoreDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(dirFD)
+	rf, err := openCheckpointFile(dirFD, dir, checkpointfiles.PagesFileName, unix.O_RDONLY)
+	if err != nil {
+		return nil, err
+	}
+	want, err := pf.Stat()
+	if err != nil {
+		rf.Close()
+		return nil, err
+	}
+	if got, err := rf.Stat(); err != nil || !os.SameFile(got, want) {
+		rf.Close()
+		return nil, fmt.Errorf("%q was replaced (%v)", rf.Name(), err)
+	}
+	return rf, nil
+}
+
 // openPagesFile opens the checkpoint pages file for reading. Its contents are
 // page-aligned, so it can be opened with O_DIRECT.
 func openPagesFile(dirFD int, imagePath string, directIO DirectIO) (*os.File, error) {
@@ -2321,6 +2346,7 @@ type CheckpointOpts struct {
 	Resume                    bool
 	Direct                    bool
 	Incremental               bool
+	Rebase                    bool
 	ExcludeCommittedZeroPages bool
 	CudaCheckpointPath        string
 	CudaCheckpointSequential  bool
@@ -2366,6 +2392,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		AppMFExcludeCommittedZeroPages: opts.ExcludeCommittedZeroPages,
 		Resume:                         opts.Resume,
 		Incremental:                    opts.Incremental,
+		Rebase:                         opts.Rebase,
 		CudaCheckpointPath:             opts.CudaCheckpointPath,
 		CudaCheckpointSequential:       opts.CudaCheckpointSequential,
 		SplitFSCheckpointPaths:         bundles,
@@ -2439,6 +2466,14 @@ func setCheckpointOptsFilesForLocalCheckpoint(conf *config.Config, imagePath str
 	}
 	opt.FilePayload.Files = files
 	opt.HavePagesFile = len(files) > 1
+	if opts.Rebase && opt.HavePagesFile {
+		rf, err := reopenPagesFile(imagePath, files[len(files)-1])
+		if err != nil {
+			return fmt.Errorf("opening checkpoint pages file for reading: %w", err)
+		}
+		opt.FilePayload.Files = append(opt.FilePayload.Files, rf)
+	}
+
 	if len(bundles) > 0 {
 		cleanLocalFiles := cleanup.Make(func() {
 			for _, f := range files {

@@ -19,6 +19,7 @@ import (
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -54,6 +55,47 @@ func (mm *MemoryManager) InvalidateUnsavable(ctx context.Context, invalidated ma
 		invalidated[m] = struct{}{}
 	}
 	return nil
+}
+
+// TrackWrites makes private memory copy-on-write, as if by Fork, and marks it
+// as unchanged in the MemoryFile until it is written to.
+//
+// Preconditions:
+//   - Private memory has not changed since the checkpoint that mm.mf was
+//     restored from or continues from.
+//   - TrackWrites is called for all other MemoryManagers that might map the same
+//     private memory for writing without copy-on-write; since Fork makes shared
+//     memory copy-on-write, there are none.
+func (mm *MemoryManager) TrackWrites() {
+	mm.activeMu.Lock()
+	defer mm.activeMu.Unlock()
+	if mm.hasPinned {
+		// Pinned pages may be written to at any time.
+		return
+	}
+	var unmapAR hostarch.AddrRange
+	for pseg := mm.pmas.FirstSegment(); pseg.Ok(); pseg = pseg.NextSegment() {
+		pma := pseg.ValuePtr()
+		if !pma.private {
+			continue
+		}
+		if !pma.needCOW {
+			pma.needCOW = true
+			if pma.effectivePerms.Write {
+				if unmapAR.End == pseg.Start() {
+					unmapAR.End = pseg.End()
+				} else {
+					mm.unmapASLocked(unmapAR)
+					unmapAR = pseg.Range()
+				}
+				pma.effectivePerms.Write = false
+			}
+			pma.maxPerms.Write = false
+		}
+		mm.mf.MarkUnchanged(pseg.fileRange())
+	}
+	mm.unmapASLocked(unmapAR)
+	mm.pmas.MergeAll()
 }
 
 // afterLoad is invoked by stateify.

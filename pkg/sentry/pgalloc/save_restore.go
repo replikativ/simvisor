@@ -188,14 +188,18 @@ type SaveOpts struct {
 	// the host in place rather than decommit them.
 	ExitAfterSaving bool
 
-	// If Incremental is true and f was restored on demand, pages that did not
-	// change since are saved as references to the pages files of that checkpoint, rather than loaded and
+	// If Incremental is true and f was restored on demand or continues from an
+	// earlier checkpoint, pages that did not change since are saved as
+	// references to the pages files of that checkpoint, rather than loaded and
 	// written again.
 	Incremental bool
 
+	// If Rebase is true, ContinueFromSave may be called after SaveTo.
+	Rebase bool
+
 	// OwnLayer is the number of the pages file that is being written: 0
 	// unless Incremental is true, and otherwise the number of pages files
-	// that the application memory file was restored from.
+	// that the application memory file was restored from or continues from.
 	OwnLayer uint64
 }
 
@@ -250,19 +254,25 @@ func (f *MemoryFile) unchangedRanges(unloaded []baseRange) []baseRange {
 	const maxJobBytes = 1 << 20
 
 	// Only look at pages that are allocated, since reading others would commit
-	// them.
-	var jobs []baseRange
+	// them. Compare those that are not known to be unchanged.
+	var known, jobs []baseRange
 	for _, br := range f.layer.ranges {
 		for maseg := f.memAcct.LowerBoundSegment(br.Start); maseg.Ok() && maseg.Start() < br.End; maseg = maseg.NextSegment() {
 			splitByBase(unloaded, br.Intersect(maseg.Range()), func(fr memmap.FileRange, isUnloaded bool, _ uint64) {
 				if isUnloaded {
 					return
 				}
-				for fr.Length() != 0 {
-					job := memmap.FileRange{fr.Start, min(fr.End, fr.Start+maxJobBytes)}
-					jobs = append(jobs, baseRange{job, br.off + (job.Start - br.Start)})
-					fr.Start = job.End
-				}
+				f.unchanged.split(fr, func(fr memmap.FileRange, isUnchanged bool) {
+					if isUnchanged {
+						known = append(known, baseRange{fr, br.off + (fr.Start - br.Start)})
+						return
+					}
+					for fr.Length() != 0 {
+						job := memmap.FileRange{fr.Start, min(fr.End, fr.Start+maxJobBytes)}
+						jobs = append(jobs, baseRange{job, br.off + (job.Start - br.Start)})
+						fr.Start = job.End
+					}
+				})
 			})
 		}
 	}
@@ -309,7 +319,7 @@ func (f *MemoryFile) unchangedRanges(unloaded []baseRange) []baseRange {
 		}()
 	}
 	wg.Wait()
-	return slices.Concat(results...)
+	return append(known, slices.Concat(results...)...)
 }
 
 // splitByBase calls fn on the parts of fr in order, with inBase set for those
@@ -418,12 +428,21 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 	)
 	var savedBase []*pgallocpb.BaseRangeProto
 	savedBaseBytes := uint64(0)
+	var layerErr error
 	asyncWritePages := func(fr memmap.FileRange) {}
 	if amfs != nil {
+		f.savedRanges = nil
 		asyncWriteOwnPages := func(fr memmap.FileRange) {
 			amount := fr.Length()
 			queuedPageBytes += amount
 			amfs.pf.mu.Lock()
+			if opts.Rebase {
+				off, err := stateio.LayerOffset(opts.OwnLayer, amfs.pf.saveOff+amount-1)
+				if err != nil {
+					layerErr = err
+				}
+				f.savedRanges = append(f.savedRanges, baseRange{fr, off - (amount - 1)})
+			}
 			amfs.pf.unsaved.PushBack(apsRange{
 				amfs:      amfs,
 				FileRange: fr,
@@ -439,6 +458,9 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 					return
 				}
 				savedBaseBytes += part.Length()
+				if opts.Rebase {
+					f.savedRanges = append(f.savedRanges, baseRange{part, off})
+				}
 				savedBase = append(savedBase, &pgallocpb.BaseRangeProto{
 					Start:  part.Start,
 					End:    part.End,
@@ -724,6 +746,9 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		// MemoryFiles share a pages file, so a mismatch shifts the
 		// PagesFileOffset used to restore every subsequent MemoryFile.
 		return fmt.Errorf("async page save queued %d bytes, but metadata describes %d bytes", queuedPageBytes+savedBaseBytes, f.knownCommittedBytes)
+	}
+	if layerErr != nil {
+		return fmt.Errorf("can't continue from this checkpoint: %w", layerErr)
 	}
 	pb := f.exportMetadataProto()
 	if opts.OwnLayer != 0 {
