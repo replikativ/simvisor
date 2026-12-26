@@ -1467,12 +1467,43 @@ func checkPMAPerms(t *testing.T, mm *MemoryManager) {
 	}
 }
 
-// TestUnloadedPages tests changing memory that was not loaded from a checkpoint,
-// and is copy-on-write in order to track changes.
+// layerAddressSpace is a platform.AddressSpace that records which pages are
+// mapped from files other than mf.
+type layerAddressSpace struct {
+	platform.AddressSpace
+	mf     memmap.File
+	layers map[hostarch.Addr]struct{}
+}
+
+func (as *layerAddressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
+	as.Unmap(addr, fr.Length())
+	if f != as.mf {
+		for off := uint64(0); off < fr.Length(); off += pageSize {
+			as.layers[addr+hostarch.Addr(off)] = struct{}{}
+		}
+	}
+	return nil
+}
+
+func (as *layerAddressSpace) Unmap(addr hostarch.Addr, length uint64) {
+	for page := range as.layers {
+		if page >= addr && uint64(page-addr) < length {
+			delete(as.layers, page)
+		}
+	}
+}
+
+func (as *layerAddressSpace) Release() {}
+
+// TestUnloadedPages tests that application mappings of a checkpoint instead of
+// pages that were not loaded from it are removed when the pages change.
 func TestUnloadedPages(t *testing.T) {
 	const size = 2 * hostarch.HugePageSize
 	readOnly := 1<<20 + 5*pageSizeAddr // offset of a read-only mapping
 	ctx := contexttest.Context(t)
+	if platform.FromContext(ctx).MapUnit() != 0 {
+		t.Skip("platform doesn't map checkpoints")
+	}
 
 	src := newTestMemoryFile(t)
 	fr, err := src.Allocate(size, pgalloc.AllocOpts{Kind: usage.Anonymous})
@@ -1504,7 +1535,7 @@ func TestUnloadedPages(t *testing.T) {
 		t.Fatalf("async page save got err %v want nil", err)
 	}
 
-	restore := func(t *testing.T) (*MemoryManager, hostarch.Addr) {
+	restore := func(t *testing.T) (*MemoryManager, *layerAddressSpace, hostarch.Addr) {
 		mf := newTestMemoryFile(t)
 		apfl, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewPagesFileFDReaderDefault(open(), 1), func(error) {}, nil, pgalloc.AsyncPagesFileLoadOpts{OnDemand: true})
 		if err != nil {
@@ -1516,6 +1547,8 @@ func TestUnloadedPages(t *testing.T) {
 		apfl.MemoryFilesDone()
 		mm := testMemoryManager(ctx, t)
 		mm.mf = mf // mm has no mappings yet.
+		as := &layerAddressSpace{mf: mf, layers: make(map[hostarch.Addr]struct{})}
+		mm.as = as
 		t.Cleanup(func() { mm.DecUsers(ctx) })
 		addr, err := mm.MMap(ctx, memmap.MMapOpts{
 			Addr:     0x40000000,
@@ -1551,11 +1584,22 @@ func TestUnloadedPages(t *testing.T) {
 			mm.addRSSLocked(p.ar)
 		}
 		mm.activeMu.Unlock()
-		mm.TrackWrites()
-		return mm, addr
+		mm.TrackWrites(false /* unmapLayers */)
+		if err := mm.HandleUserFault(ctx, addr, hostarch.Read, 0); err != nil {
+			t.Fatalf("HandleUserFault got err %v want nil", err)
+		}
+		if got, want := len(as.layers), int(size/pageSize); got != want {
+			t.Fatalf("got %d pages mapped from the checkpoint, want %d", got, want)
+		}
+		return mm, as, addr
 	}
-	check := func(t *testing.T, mm *MemoryManager, addr hostarch.Addr, changed hostarch.AddrRange, want byte) {
+	check := func(t *testing.T, mm *MemoryManager, as *layerAddressSpace, addr hostarch.Addr, changed hostarch.AddrRange, want byte) {
 		t.Helper()
+		for page := range as.layers {
+			if changed.Contains(page) {
+				t.Errorf("changed page %#x is mapped from the checkpoint", page-addr)
+			}
+		}
 		got := make([]byte, size)
 		if _, err := mm.CopyIn(ctx, addr, got, usermem.IOOpts{}); err != nil {
 			t.Fatalf("CopyIn got err %v want nil", err)
@@ -1574,7 +1618,7 @@ func TestUnloadedPages(t *testing.T) {
 
 	for _, load := range []bool{false, true} {
 		t.Run(fmt.Sprintf("Write/loaded=%t", load), func(t *testing.T) {
-			mm, addr := restore(t)
+			mm, as, addr := restore(t)
 			if load {
 				if _, err := mm.CopyIn(ctx, addr, make([]byte, size), usermem.IOOpts{}); err != nil {
 					t.Fatalf("CopyIn got err %v want nil", err)
@@ -1584,9 +1628,9 @@ func TestUnloadedPages(t *testing.T) {
 			if _, err := mm.CopyOut(ctx, last.Start, bytes.Repeat([]byte{2}, pageSizeInt), usermem.IOOpts{}); err != nil {
 				t.Fatalf("CopyOut got err %v want nil", err)
 			}
-			check(t, mm, addr, last, 2)
-			if _, err := mm.CopyOut(ctx, last.End, []byte{2}, usermem.IOOpts{}); err == nil {
-				t.Errorf("CopyOut allowed writing to a read-only mapping")
+			check(t, mm, as, addr, last, 2)
+			if err := mm.HandleUserFault(ctx, last.End, hostarch.Write, 0); err == nil {
+				t.Errorf("HandleUserFault allowed writing to a read-only mapping")
 			}
 		})
 	}
@@ -1600,12 +1644,20 @@ func TestUnloadedPages(t *testing.T) {
 		{"WholeHugePage", pageSizeAddr, size},
 	} {
 		t.Run("Decommit/"+tc.name, func(t *testing.T) {
-			mm, addr := restore(t)
+			mm, as, addr := restore(t)
 			changed := hostarch.AddrRange{addr + tc.start, addr + tc.end}
 			if err := mm.Decommit(changed.Start, uint64(changed.Length())); err != nil {
 				t.Fatalf("Decommit got err %v want nil", err)
 			}
-			check(t, mm, addr, changed, 0)
+			check(t, mm, as, addr, changed, 0)
 		})
 	}
+	t.Run("UnmapLayers", func(t *testing.T) {
+		mm, as, addr := restore(t)
+		mm.TrackWrites(true /* unmapLayers */)
+		if len(as.layers) != 0 {
+			t.Errorf("%d pages are still mapped from the checkpoint", len(as.layers))
+		}
+		check(t, mm, as, addr, hostarch.AddrRange{}, 0)
+	})
 }

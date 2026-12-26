@@ -699,6 +699,11 @@ func (mm *MemoryManager) isPMACopyOnWriteLocked(vseg vmaIterator, pseg pmaIterat
 	// additional references can only be taken by mm.Fork(), which is excluded
 	// by mm.activeMu, so this isn't racy.
 	if mm.mf.OwnForWrite(pseg.fileRange()) {
+		if mm.mf.MapsLayers() {
+			// mm.as may map an earlier checkpoint instead of mm.mf here, which
+			// won't have what is written, or decommitted, from now on.
+			mm.unmapASLocked(pseg.Range())
+		}
 		pma.needCOW = false
 		// pma.private => pma.translatePerms == hostarch.AnyAccess
 		vma := vseg.ValuePtr()

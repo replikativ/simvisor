@@ -120,7 +120,11 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 		if pma.needCOW {
 			perms.Write = false
 		}
-		if perms.Any() { // MapFile precondition
+		if mm.canMapLayers(pma, perms) && platformEffect == memmap.PlatformEffectDefault {
+			if err := mm.mapPrivateLayersLocked(pseg, pmaMapAR, perms); err != nil {
+				return err
+			}
+		} else if perms.Any() { // MapFile precondition
 			// If the length of the mapping exceeds singleMapThreshold, call
 			// AddressSpace.MapFile() on singleMapThreshold-aligned chunks so
 			// we can check ctx.Killed() reasonably frequently.
@@ -146,6 +150,38 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 			}
 		}
 		pseg = pseg.NextSegment()
+	}
+	return nil
+}
+
+// canMapLayers returns true if pages of pma that have not been loaded can be
+// mapped from the checkpoint that has them, instead of loading them.
+func (mm *MemoryManager) canMapLayers(pma *pma, perms hostarch.AccessType) bool {
+	return pma.private && pma.needCOW && mm.mf.TracksChanges() &&
+		// Only map for reading. The filesystem that has the checkpoint may
+		// not allow execution.
+		perms.Read && !perms.Write && !perms.Execute &&
+		// Platforms that limit the size of mappings use File.MapInternal().
+		mm.p.MapUnit() == 0
+}
+
+// mapPrivateLayersLocked maps ar, which is in pseg, from mm.mf and the
+// checkpoint that has pages that are not loaded. It may map more than ar, as
+// far as this doesn't load pages.
+//
+// +checklocksread:mm.activeMu
+func (mm *MemoryManager) mapPrivateLayersLocked(pseg pmaIterator, ar hostarch.AddrRange, perms hostarch.AccessType) error {
+	for ar.Start < ar.End {
+		// Map all that follows and is contiguous in the checkpoint.
+		file, fr := mm.mf.UnloadedLayer(pseg.fileRangeOf(hostarch.AddrRange{ar.Start, pseg.End()}))
+		if file == nil {
+			file = mm.mf
+			fr.End = min(fr.End, fr.Start+uint64(ar.Length()))
+		}
+		if err := mm.as.MapFile(ar.Start, file, fr, perms, false /* precommit */); err != nil {
+			return err
+		}
+		ar.Start += hostarch.Addr(fr.Length())
 	}
 	return nil
 }

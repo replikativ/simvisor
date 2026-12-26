@@ -193,6 +193,12 @@ func preadFull(fd int32, p []byte, off int64) (int, error) {
 	return done, nil
 }
 
+// At returns the file and the offset in it that l provides at off.
+func (l *LayerFiles) At(off uint64) (int32, uint64) {
+	fd, fdOff := l.at(int64(off))
+	return fd, uint64(fdOff)
+}
+
 func (l *LayerFiles) at(off int64) (int32, int64) {
 	if len(l.fds) == 1 {
 		// Allow all offsets if there is nothing to tell apart.
