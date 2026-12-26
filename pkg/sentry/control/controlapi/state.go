@@ -46,7 +46,8 @@ type SaveOpts struct {
 	// 1. checkpoint state file.
 	// 2. optional checkpoint pages metadata file (if HavePagesFile is true).
 	// 3. optional checkpoint pages file (if HavePagesFile is true).
-	// 4. 4 files (manifest, multi-tar, pages metadata, pages) per bundle in
+	// 4. checkpoint pages file opened for reading (if Rebase is true).
+	// 5. 4 files (manifest, multi-tar, pages metadata, pages) per bundle in
 	//    SplitFSCheckpointPaths, in bundle order.
 	urpc.FilePayload
 
@@ -54,6 +55,9 @@ type SaveOpts struct {
 	// was restored on demand is saved as references to the pages files that it
 	// was restored from.
 	Incremental bool `json:"incremental"`
+
+	// Rebase indicates that later incremental checkpoints refer to this one.
+	Rebase bool `json:"rebase"`
 
 	// Resume indicates if the sandbox process should continue running
 	// after checkpointing.

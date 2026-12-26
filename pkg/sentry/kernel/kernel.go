@@ -51,6 +51,7 @@ import (
 	"gvisor.dev/gvisor/pkg/devutil"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/eventchannel"
+	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/fdnotifier"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/log"
@@ -805,20 +806,26 @@ func savePrivateMFs(ctx context.Context, w io.Writer, mfsToSave map[checkpoint.R
 }
 
 // SaveTo saves the state of k to stateFile. It takes ownership of stateFile,
-// pagesMetadata, pagesFile, and fsOpts, even if it returns a non-nil error.
+// pagesMetadata, pagesFile, rebaseFile, and fsOpts, even if it returns a non-nil
+// error. If rebaseFile is not nil, later incremental checkpoints refer to this
+// one, and rebaseFile provides the contents of pagesFile.
 //
 // Preconditions: The kernel must be paused throughout the call to SaveTo.
 //
 // +checklocksexclude:k.extMu
 // +checklocksexclude:k.runningTasksMu
 // +checklocksexclude:k.tasks.mu
-func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume, incremental bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, graphEngine *bool) error {
+func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume, incremental bool, rebaseFile *fd.FD, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, graphEngine *bool) error {
 	// The bypass is part of the saved task state, so it is armed before the
 	// state is written and covers both resuming after the save and restoring.
 	k.armSeccompRestartSyscallBypasses()
 
 	stateFileCleanup := cleanup.Make(func() { stateFile.Close() })
 	defer stateFileCleanup.Clean()
+	if rebaseFile != nil {
+		// This has no effect if saveToLocked() released it.
+		defer rebaseFile.Close()
+	}
 
 	parallelMFSave := pagesMetadata != nil
 	var pagesCleanup cleanup.Cleanup
@@ -844,16 +851,20 @@ func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCl
 			state.EnableGraphEngine(*graphEngine)
 			defer state.EnableGraphEngine(prevGraphEngine)
 		}
-		return k.saveToLocked(ctx, stateFile, pagesMetadata, pagesFile, appMFExcludeCommittedZeroPages, resume, incremental, fsOpts, vfsOpts, &stateFileCleanup, &pagesCleanup, &fsCleanup)
+		return k.saveToLocked(ctx, stateFile, pagesMetadata, pagesFile, appMFExcludeCommittedZeroPages, resume, incremental, rebaseFile, fsOpts, vfsOpts, &stateFileCleanup, &pagesCleanup, &fsCleanup)
 	})
 }
 
 // saveToLocked saves the kernel state while the kernel is paused and quiesced.
 //
 // Preconditions: The kernel must be paused and quiesced.
-func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume, incremental bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, stateFileCleanup, pagesCleanup, fsCleanup *cleanup.Cleanup) error {
+func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume, incremental bool, rebaseFile *fd.FD, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, stateFileCleanup, pagesCleanup, fsCleanup *cleanup.Cleanup) error {
 	saveStart := time.Now()
 
+	rebase := rebaseFile != nil
+	if rebase && (fsOpts != nil || pagesFile == nil || !resume) {
+		return fmt.Errorf("continuing from a checkpoint needs a pages file and a sandbox that is left running, without split filesystems")
+	}
 	if incremental && pagesFile == nil {
 		return fmt.Errorf("an incremental checkpoint needs a pages file")
 	}
@@ -898,7 +909,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		mfSaveWg.Add(1)
 		go func() {
 			defer mfSaveWg.Done()
-			mfSaveErr = k.saveMemoryFiles(ctx, nil, pagesMetadata, pagesFile, mfsToSaveActual, appMFExcludeCommittedZeroPages, resume, incremental) // transfers ownership
+			mfSaveErr = k.saveMemoryFiles(ctx, nil, pagesMetadata, pagesFile, mfsToSaveActual, appMFExcludeCommittedZeroPages, resume, incremental, rebase) // transfers ownership
 		}()
 		pagesCleanup.Release()
 		// Defer a Wait() so we wait for k.saveMemoryFiles() to complete even if we
@@ -963,7 +974,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 			return mfSaveErr
 		}
 	} else {
-		mfSaveErr = k.saveMemoryFiles(ctx, stateFile, nil, nil, mfsToSaveActual, appMFExcludeCommittedZeroPages, resume, incremental)
+		mfSaveErr = k.saveMemoryFiles(ctx, stateFile, nil, nil, mfsToSaveActual, appMFExcludeCommittedZeroPages, resume, incremental, rebase)
 		if mfSaveErr != nil {
 			return mfSaveErr
 		}
@@ -974,6 +985,25 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		if err != nil {
 			return fmt.Errorf("closing state file failed: %w", err)
 		}
+	}
+
+	if rebase {
+		trackStart := time.Now()
+		old := k.mf.LayerFiles()
+		var files *stateio.LayerFiles
+		if incremental {
+			files = old
+		}
+		files = files.With(int32(rebaseFile.Release()))
+		k.mf.ContinueFromSave(files)
+		for _, mf := range mfsToSave {
+			mf.ContinueFromSave(files)
+		}
+		k.trackWrites()
+		if old != nil && !incremental {
+			old.Close()
+		}
+		log.Infof("Continuing from the checkpoint took [%s].", time.Since(trackStart))
 	}
 
 	log.Infof("Overall save took [%s].", time.Since(saveStart))
@@ -991,7 +1021,7 @@ func (k *Kernel) BeforeResume(ctx context.Context) {
 // pagesFile must be non-nil, saveMemoryFiles takes ownership of both
 // pagesMetadata and pagesFile (even if it returns a non-nil error), and
 // MemoryFile state will be saved to pagesMetadata and pagesFile.
-func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, appMFExcludeCommittedZeroPages, resume, incremental bool) error {
+func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, appMFExcludeCommittedZeroPages, resume, incremental, rebase bool) error {
 	memoryStart := time.Now()
 
 	pmw := w
@@ -1005,6 +1035,7 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 	mfOpts := pgalloc.SaveOpts{
 		ExcludeCommittedZeroPages: appMFExcludeCommittedZeroPages,
 		ExitAfterSaving:           !resume,
+		Rebase:                    rebase,
 	}
 	if incremental {
 		mfOpts.Incremental = true
@@ -1120,6 +1151,18 @@ func (k *Kernel) forEachMM(fn func(*mm.MemoryManager) error) error {
 	return nil
 }
 
+// trackWrites lets the next incremental checkpoint know which application
+// memory changed.
+//
+// Preconditions: The kernel must be paused, and have been since the checkpoint
+// that k.mf was restored from or continues from.
+func (k *Kernel) trackWrites() {
+	k.forEachMM(func(memMgr *mm.MemoryManager) error {
+		memMgr.TrackWrites()
+		return nil
+	})
+}
+
 // Preconditions: The kernel must be paused.
 func (k *Kernel) invalidateUnsavableMappings(ctx context.Context) error {
 	invalidatedMappables := make(map[memmap.Mappable]struct{})
@@ -1191,6 +1234,10 @@ func (k *Kernel) LoadFrom(ctx context.Context, r io.Reader, asyncMFLoader *Async
 			return fmt.Errorf("main MF start failed: %w", err)
 		}
 		timeline.Reached("Main MemoryFile loading started")
+	}
+
+	if k.mf.TracksChanges() {
+		k.trackWrites()
 	}
 
 	k.Timekeeper().SetClocks(clocks, k.vdsoParams)

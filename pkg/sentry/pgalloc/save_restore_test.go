@@ -907,6 +907,171 @@ func TestOnDemandLoadCompletes(t *testing.T) {
 	}
 }
 
+// TestSaveRebase saves a memory file that stays in use several times, each
+// time continuing from the last checkpoint, and checks that every checkpoint
+// has the contents of its time and only the pages that changed before it.
+func TestSaveRebase(t *testing.T) {
+	const (
+		numPages    = 512
+		generations = 10
+	)
+	pageSize := uint64(hostarch.PageSize)
+	rng := rand.New(rand.NewSource(2))
+	dir := t.TempDir()
+	open := func(gen int) int32 {
+		t.Helper()
+		file, err := os.OpenFile(filepath.Join(dir, fmt.Sprint(gen)), os.O_CREATE|os.O_RDWR, 0644)
+		if err != nil {
+			t.Fatalf("OpenFile: %v", err)
+		}
+		defer file.Close()
+		return int32(dupTestFD(t, file))
+	}
+	f := newSaveTestMemoryFile(t, "", false)
+	fr, err := f.Allocate(numPages*pageSize, AllocOpts{Mode: AllocateUncommitted})
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	// Pages in the first half announce writes to them, others do not.
+	tracked := memmap.FileRange{fr.Start, fr.Start + fr.Length()/2}
+	page := func(f *MemoryFile, i uint64) []byte {
+		t.Helper()
+		start := fr.Start + i*pageSize
+		bs, err := f.MapInternal(memmap.FileRange{start, start + pageSize}, hostarch.ReadWrite)
+		if err != nil {
+			t.Fatalf("MapInternal: %v", err)
+		}
+		return bs.Head().ToSlice()
+	}
+	want := make([]byte, numPages)
+	for i := range want {
+		want[i] = byte(rng.Intn(4)) // 0 for some pages
+		page(f, uint64(i))[7] = want[i]
+	}
+	changes := numPages
+	for gen := 0; gen < generations; gen++ {
+		fdw := stateio.NewPagesFileFDWriterDefault(open(gen))
+		done := make(chan error, 1)
+		apfs, err := StartAsyncPagesFileSave(fdw, func(err error) { done <- err })
+		if err != nil {
+			t.Fatalf("StartAsyncPagesFileSave: %v", err)
+		}
+		var metadata bytes.Buffer
+		files := f.LayerFiles()
+		saveErr := f.SaveTo(context.Background(), &metadata, &SaveOpts{
+			ExcludeCommittedZeroPages: true,
+			PagesFile:                 apfs,
+			Incremental:               true,
+			Rebase:                    true,
+			OwnLayer:                  uint64(files.Len()),
+		})
+		apfs.MemoryFilesDone()
+		if err := errors.Join(saveErr, <-done); err != nil {
+			t.Fatalf("saving failed: %v", err)
+		}
+		f.ContinueFromSave(files.With(open(gen)))
+		f.MarkUnchanged(tracked)
+		info, err := os.Stat(filepath.Join(dir, fmt.Sprint(gen)))
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+		if got, limit := uint64(info.Size()), uint64(changes)*pageSize; got > limit {
+			t.Errorf("generation %d: wrote %d bytes, want at most %d", gen, got, limit)
+		}
+
+		var fds []int32
+		for i := 0; i <= gen; i++ {
+			fds = append(fds, open(i))
+		}
+		apfl, err := StartAsyncPagesFileLoad(stateio.NewLayeredPagesFileFDReaderDefault(fds, 1), func(error) {}, nil, AsyncPagesFileLoadOpts{OnDemand: true, Layers: uint64(len(fds))})
+		if err != nil {
+			t.Fatalf("StartAsyncPagesFileLoad: %v", err)
+		}
+		restored := newSaveTestMemoryFile(t, "", false)
+		if err := restored.LoadFrom(context.Background(), &metadata, &LoadOpts{PagesFile: apfl}); err != nil {
+			t.Fatalf("LoadFrom: %v", err)
+		}
+		apfl.MemoryFilesDone()
+		for i := range want {
+			if got := page(restored, uint64(i))[7]; got != want[i] {
+				t.Fatalf("generation %d: page %d: got %d, want %d", gen, i, got, want[i])
+			}
+		}
+
+		changes = 0
+		for n := 0; n < 20; n++ {
+			i := uint64(rng.Intn(numPages))
+			pfr := memmap.FileRange{fr.Start + i*pageSize, fr.Start + (i+1)*pageSize}
+			if n%5 == 0 {
+				f.Decommit(pfr)
+				want[i] = 0
+				continue
+			}
+			if tracked.IsSupersetOf(pfr) && !f.OwnForWrite(pfr) {
+				t.Fatalf("page %d has other references", i)
+			}
+			want[i] = byte(rng.Intn(4))
+			page(f, i)[7] = want[i]
+			changes++
+		}
+	}
+
+	// Pages that are allocated again are not mistaken for unchanged ones.
+	f.DecRef(fr)
+	f.mu.Lock()
+	f.unchanged.add(fr)
+	f.mu.Unlock()
+	again, err := f.Allocate(fr.Length(), AllocOpts{Mode: AllocateUncommitted})
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	f.mu.Lock()
+	f.unchanged.split(again, func(part memmap.FileRange, in bool) {
+		if in {
+			t.Errorf("%v is marked as unchanged after allocation", part)
+		}
+	})
+	f.mu.Unlock()
+}
+
+func TestPageSet(t *testing.T) {
+	const numPages = 300
+	rng := rand.New(rand.NewSource(3))
+	var s pageSet
+	want := make([]bool, numPages)
+	for n := 0; n < 2000; n++ {
+		a, b := rng.Intn(numPages), rng.Intn(numPages)
+		if a > b {
+			a, b = b, a
+		}
+		fr := memmap.FileRange{uint64(a) * hostarch.PageSize, uint64(b) * hostarch.PageSize}
+		add := rng.Intn(2) == 0
+		if add {
+			s.add(fr)
+		} else {
+			s.remove(fr)
+		}
+		for i := a; i < b; i++ {
+			want[i] = add
+		}
+		next := uint64(0)
+		s.split(memmap.FileRange{0, numPages * hostarch.PageSize}, func(part memmap.FileRange, in bool) {
+			if part.Start != next || part.Length() == 0 {
+				t.Fatalf("got part %v, want one that starts at %#x", part, next)
+			}
+			next = part.End
+			for i := part.Start / hostarch.PageSize; i < part.End/hostarch.PageSize; i++ {
+				if want[i] != in {
+					t.Fatalf("page %d: got %t, want %t", i, in, want[i])
+				}
+			}
+		})
+		if next != numPages*hostarch.PageSize {
+			t.Fatalf("parts end at %#x", next)
+		}
+	}
+}
+
 func dupTestFD(t *testing.T, file *os.File) int {
 	t.Helper()
 	fd, err := unix.Dup(int(file.Fd()))

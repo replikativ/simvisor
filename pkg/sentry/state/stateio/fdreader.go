@@ -144,6 +144,22 @@ func (l *LayerFiles) Len() int {
 	return len(l.fds)
 }
 
+// With returns the files in l, which may be nil, followed by fd. It takes
+// ownership of fd, and of the files in l.
+func (l *LayerFiles) With(fd int32) *LayerFiles {
+	if l == nil {
+		return &LayerFiles{fds: []int32{fd}}
+	}
+	l.idsMu.Lock()
+	defer l.idsMu.Unlock()
+	return &LayerFiles{fds: append(slices.Clone(l.fds), fd), ids: slices.Clone(l.ids)}
+}
+
+// CloseLast closes the last file.
+func (l *LayerFiles) CloseLast() error {
+	return unix.Close(int(l.fds[len(l.fds)-1]))
+}
+
 // Close closes the files.
 func (l *LayerFiles) Close() error {
 	var err error
