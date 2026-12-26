@@ -163,6 +163,70 @@ func (f *MemoryFile) ContinueFromSave(files *stateio.LayerFiles) {
 	f.setLayer(&checkpointLayer{files: files, ranges: ranges})
 }
 
+// layerFile is a pages file as a memmap.File that can only be mapped for
+// reading, into the address spaces of applications.
+type layerFile struct {
+	memmap.NoMapInternal
+
+	fd int
+}
+
+// IncRef implements memmap.File.IncRef. Pages files don't change, and stay
+// open for as long as a MemoryFile refers to them, so pages are not counted.
+func (layerFile) IncRef(memmap.FileRange, uint32) {}
+
+// DecRef implements memmap.File.DecRef.
+func (layerFile) DecRef(memmap.FileRange) {}
+
+// DataFD implements memmap.File.DataFD.
+func (lf layerFile) DataFD(memmap.FileRange) (int, error) { return lf.fd, nil }
+
+// FD implements memmap.File.FD.
+func (lf layerFile) FD() int { return lf.fd }
+
+// UnloadedLayer returns the file and range that has the contents of the first
+// pages of fr if they have not been loaded, or nil and the range of the first
+// pages that have been loaded.
+//
+// The returned file is only to be mapped for reading, instead of f, which
+// allows sandboxes that were restored from the same checkpoint to share the
+// pages. Unlike other uses of f, this doesn't load them. The caller must unmap
+// it before the pages change, which OwnForWrite announces.
+//
+// Preconditions:
+//   - fr.Length() > 0.
+//   - At least one reference must be held on all pages in fr.
+//   - All holders of references on pages in fr call OwnForWrite before they
+//     write to them.
+func (f *MemoryFile) UnloadedLayer(fr memmap.FileRange) (memmap.File, memmap.FileRange) {
+	amfl := f.asyncPageLoad.Load()
+	if amfl == nil || amfl.pf.layerFiles == nil {
+		return nil, fr
+	}
+	amfl.pf.mu.Lock()
+	defer amfl.pf.mu.Unlock()
+	ulseg := amfl.unloaded.LowerBoundSegment(fr.Start)
+	if !ulseg.Ok() || ulseg.Start() >= fr.End {
+		return nil, fr
+	}
+	if ulseg.Start() > fr.Start {
+		return nil, memmap.FileRange{fr.Start, ulseg.Start()}
+	}
+	off := ulseg.ValuePtr().off + (fr.Start - ulseg.Start())
+	end := ulseg.End()
+	for next := ulseg.NextSegment(); next.Ok() && next.Start() == end && end < fr.End && next.ValuePtr().off == off+(end-fr.Start); next = next.NextSegment() {
+		end = next.End()
+	}
+	fd, fdOff := amfl.pf.layerFiles.At(off)
+	f.mapsLayers.Store(true)
+	return layerFile{fd: int(fd)}, memmap.FileRange{fdOff, fdOff + min(end, fr.End) - fr.Start}
+}
+
+// MapsLayers returns true if UnloadedLayer ever returned a file.
+func (f *MemoryFile) MapsLayers() bool {
+	return f.mapsLayers.Load()
+}
+
 // onDemandWriteUnit is the size of the ranges that become private when a page in
 // them that has not been loaded is first written to.
 const onDemandWriteUnit = 16 << 10

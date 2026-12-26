@@ -999,8 +999,10 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		for _, mf := range mfsToSave {
 			mf.ContinueFromSave(files)
 		}
-		k.trackWrites()
-		if old != nil && !incremental {
+		// Unless they are still needed, stop using the earlier pages files.
+		retire := old != nil && !incremental
+		k.trackWrites(retire)
+		if retire {
 			old.Close()
 		}
 		log.Infof("Continuing from the checkpoint took [%s].", time.Since(trackStart))
@@ -1152,13 +1154,14 @@ func (k *Kernel) forEachMM(fn func(*mm.MemoryManager) error) error {
 }
 
 // trackWrites lets the next incremental checkpoint know which application
-// memory changed.
+// memory changed. If unmapLayers is true, applications don't map earlier pages
+// files when it returns.
 //
 // Preconditions: The kernel must be paused, and have been since the checkpoint
 // that k.mf was restored from or continues from.
-func (k *Kernel) trackWrites() {
+func (k *Kernel) trackWrites(unmapLayers bool) {
 	k.forEachMM(func(memMgr *mm.MemoryManager) error {
-		memMgr.TrackWrites()
+		memMgr.TrackWrites(unmapLayers)
 		return nil
 	})
 }
@@ -1237,7 +1240,7 @@ func (k *Kernel) LoadFrom(ctx context.Context, r io.Reader, asyncMFLoader *Async
 	}
 
 	if k.mf.TracksChanges() {
-		k.trackWrites()
+		k.trackWrites(false /* unmapLayers */)
 	}
 
 	k.Timekeeper().SetClocks(clocks, k.vdsoParams)
