@@ -225,7 +225,7 @@ type SwitchArchOpts struct {
 func init() {
 	KernelCodeSegment.setCode64(0, 0, 0)
 	KernelDataSegment.setData(0, 0xffffffff, 0)
-	UserCodeSegment32.setCode64(0, 0, 3)
+	UserCodeSegment32.setCode32(0, 0xffffffff, 3)
 	UserDataSegment.setData(0, 0xffffffff, 3)
 	UserCodeSegment64.setCode64(0, 0, 3)
 }

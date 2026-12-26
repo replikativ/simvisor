@@ -487,12 +487,15 @@ user:
 	MOVQ CX,  PTRACE_RAX(AX)               // Save everything else.
 	MOVQ CX,  PTRACE_ORIGRAX(AX)
 
-	CMPB CPU_HAS_FSGSBASE(GS), $1
+	MOVQ ENTRY_CPU_SELF(GS), BX             // Load vCPU.
+	CMPB CPU_HAS_FSGSBASE(BX), $1
 	JNE sysenter_skip_gs
 	SWAP_GS()
 	BYTE $0xf3; BYTE $0x48; BYTE $0x0f; BYTE $0xae; BYTE $0xcb; // rdgsbase rbx
 	MOVQ BX, PTRACE_GS_BASE(AX)
 	SWAP_GS()
+	BYTE $0xf3; BYTE $0x48; BYTE $0x0f; BYTE $0xae; BYTE $0xc3; // rdfsbase rbx
+	MOVQ BX, PTRACE_FS_BASE(AX)
 
 sysenter_skip_gs:
 	MOVQ ENTRY_CPU_SELF(GS), AX            // Load vCPU.
@@ -658,12 +661,15 @@ user:
 	POPQ BX                                 // Restore original AX.
 	MOVQ BX, PTRACE_RAX(AX)                 // Save it.
 	MOVQ BX, PTRACE_ORIGRAX(AX)
-	CMPB CPU_HAS_FSGSBASE(GS), $1
+	MOVQ ENTRY_CPU_SELF(GS), BX             // Load vCPU.
+	CMPB CPU_HAS_FSGSBASE(BX), $1
 	JNE exception_skip_gs
 	SWAP_GS()
 	BYTE $0xf3; BYTE $0x48; BYTE $0x0f; BYTE $0xae; BYTE $0xcb; // rdgsbase rbx
 	MOVQ BX, PTRACE_GS_BASE(AX)
 	SWAP_GS()
+	BYTE $0xf3; BYTE $0x48; BYTE $0x0f; BYTE $0xae; BYTE $0xc3; // rdfsbase rbx
+	MOVQ BX, PTRACE_FS_BASE(AX)
 exception_skip_gs:
 	MOVQ 16(SP), BX; MOVQ BX, PTRACE_RIP(AX)
 	MOVQ 24(SP), CX; MOVQ CX, PTRACE_CS(AX)

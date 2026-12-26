@@ -34,6 +34,10 @@
 #include "sysmsg_offsets.h"
 #include "sysmsg_offsets_amd64.h"
 
+// Segment selectors, see arch/x86/include/asm/segment.h.
+#define USER32_CS 0x23
+#define USER_DS 0x2b
+
 // TODO(b/271631387): These globals are shared between AMD64 and ARM64; move to
 // sysmsg_lib.c.
 struct arch_state __export_arch_state;
@@ -159,6 +163,19 @@ static void set_fsbase(uint64_t fsbase) {
   }
 }
 
+// load_flat_segments makes %ds, %es and %fs usable in 32-bit mode. 64-bit code
+// ignores these selectors, but 32-bit code faults if they are null. The stub
+// doesn't track them, so they must be the same in all stub threads. Loading %fs
+// sets its base to 0.
+static void load_flat_segments(void) {
+  asm volatile(
+      "movw %w0, %%ds\n"
+      "movw %w0, %%es\n"
+      "movw %w0, %%fs\n"
+      :
+      : "r"(USER_DS));
+}
+
 // get_gsbase writes the current thread's gsbase value to ptregs.
 static uint64_t get_gsbase(void) {
   uint64_t gsbase;
@@ -247,6 +264,7 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
 
   if (thread_state == THREAD_STATE_INITIALIZING) {
     // Find a new context and exit to restore it.
+    load_flat_segments();
     init_new_thread();
     goto init;
   }
@@ -399,7 +417,11 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
 init:
   ctx = switch_context_amd64(sysmsg, ctx, ctx_state);
 restore:
-  if (fs_base != ctx->ptregs.fs_base) {
+  if (ctx->ptregs.cs == USER32_CS) {
+    // Other contexts may have changed the segments.
+    load_flat_segments();
+    set_fsbase(ctx->ptregs.fs_base);
+  } else if (fs_base != ctx->ptregs.fs_base) {
     set_fsbase(ctx->ptregs.fs_base);
   }
 

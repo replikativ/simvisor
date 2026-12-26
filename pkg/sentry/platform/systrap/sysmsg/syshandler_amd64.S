@@ -69,7 +69,8 @@
   // Don't bother save/restoring ds/es on amd64
   // movw %ds, offsetof_thread_context_ptregs_ds(%rcx)
   // movw %es, offsetof_thread_context_ptregs_es(%rcx)
-  movw %fs, offsetof_thread_context_ptregs_fs(%rcx)
+  // %fs is the same in all stub threads, see load_flat_segments().
+  // movw %fs, offsetof_thread_context_ptregs_fs(%rcx)
   movw %gs, offsetof_thread_context_ptregs_gs(%rcx)
 
   pop %rax
@@ -102,11 +103,7 @@
   movq %r9, %gs:offsetof_sysmsg_ret_addr
 
   // Restore segments. Because restoring segments is slow, restore them only if necessary.
-  movw %fs, %dx
-  cmpw %dx, offsetof_thread_context_ptregs_fs(%rcx)
-  je restored_fs
-  movw offsetof_thread_context_ptregs_fs(%rcx), %fs
-restored_fs:
+  // Loading %fs would also reset the base that __syshandler() has set.
   movw %gs, %si
   cmpw %si, offsetof_thread_context_ptregs_gs(%rcx)
   je restored_gs

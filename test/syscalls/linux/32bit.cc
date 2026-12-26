@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <sched.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,8 @@
 
 #include <csignal>
 #include <cstdint>
+#include <memory>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "absl/base/attributes.h"
@@ -27,6 +30,7 @@
 #include "test/util/platform_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -247,6 +251,64 @@ void FarCall32() {
       "leaveq\n"
       : "+c"(stack)
       : "b"(lcall), "d"(lret));
+}
+
+// 32-bit code that reads %fs:0 with a base below 4 GiB, repeatedly. It is
+// entered like kFarCall.
+constexpr char kFsLoop[] = {
+    '\x67', '\xff', '\x5c', '\x24', '\x08',           // lcall *8(%esp)
+    '\xc3',                                          // retq
+    '\x31', '\xc0',                                  // xor %eax,%eax
+    '\x64', '\x03', '\x05', '\0', '\0', '\0', '\0',  // 1: add %fs:0,%eax
+    '\x03', '\x02',                                  // add (%edx),%eax
+    '\x49',                                          // dec %ecx
+    '\x75', '\xf4',                                  // jnz 1b
+    '\xcb',                                          // lret
+};
+
+// Data and %fs segments have to survive preemption and other threads.
+TEST(Call32Bit, Segments) {
+  if (IsRunningOnGvisor() && GvisorPlatform() != Platform::kSystrap &&
+      GvisorPlatform() != Platform::kKVM) {
+    GTEST_SKIP();
+  }
+  std::vector<std::unique_ptr<ScopedThread>> threads;
+  for (uint32_t id = 1; id <= 16; id++) {
+    threads.push_back(std::make_unique<ScopedThread>([id] {
+      const Mapping m = ASSERT_NO_ERRNO_AND_VALUE(
+          Mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE | PROT_EXEC,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0));
+      memcpy(m.ptr(), kFsLoop, sizeof(kFsLoop));
+      uint32_t* data = reinterpret_cast<uint32_t*>(m.addr() + 1024);
+      *data = id;
+      uint32_t* target = reinterpret_cast<uint32_t*>(m.endaddr()) - 2;
+      target[0] = m.addr() + 6;
+      target[1] = 0x23;
+      for (int i = 0; i < 20; i++) {
+        constexpr uint32_t kLoops = 1000000;
+        uint32_t sum = 0, loops = kLoops;
+        asm volatile(
+            "movl $0x2b, %%eax\n"
+            "movl %%eax, %%ds\n"
+            "movl %%eax, %%es\n"
+            "rdfsbase %%r12\n"
+            "movl %%eax, %%fs\n"
+            "wrfsbase %%rdx\n"
+            "movq %%rsp, %%r13\n"
+            "movq %[stack], %%rsp\n"
+            "callq *%[code]\n"
+            "movq %%r13, %%rsp\n"
+            "wrfsbase %%r12\n"
+            : "=&a"(sum), "+c"(loops)
+            : "d"(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(data))),
+              [code] "D"(m.addr()), [stack] "S"(target)
+            : "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "memory",
+              "cc");
+        ASSERT_EQ(sum, 2 * id * kLoops);
+        sched_yield();
+      }
+    }));
+  }
 }
 
 TEST(Call32Bit, Disallowed) {
