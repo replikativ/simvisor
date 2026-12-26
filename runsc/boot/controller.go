@@ -20,6 +20,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	gtime "time"
@@ -427,8 +428,11 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	timer.Reached("got restore readers")
 
 	cm.restorer = &restorer{
-		cm:         cm,
-		background: o.Background,
+		cm: cm,
+		// Restoring can't wait for pages that are only loaded when the
+		// application needs them.
+		background: o.Background || o.OnDemand,
+		onDemand:   o.OnDemand,
 		timer:      timer,
 	}
 
@@ -443,7 +447,11 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 		// This immediately starts loading the main MemoryFile asynchronously.
 		// For background restore, throttle page loading until the kernel is
 		// restored, so that restore does not wait behind page reads.
-		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, cm.restorer.mainMF, timer.Fork("PagesFileLoader"), pgalloc.AsyncPagesFileLoadOpts{Throttled: o.Background}) // transfers ownership
+		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, cm.restorer.mainMF, timer.Fork("PagesFileLoader"), pgalloc.AsyncPagesFileLoadOpts{
+			Throttled: o.Background,
+			OnDemand:  o.OnDemand,
+			Layers:    uint64(o.NumBasePagesFiles) + 1,
+		}) // transfers ownership
 		pagesMetadata = nil
 		pagesFile = nil
 		timer.Reached("created async MF loader")
@@ -566,6 +574,20 @@ func getRestoreReadersForLocalCheckpointFiles(o *sentryapi.RestoreOpts, cpus int
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	pagesFDs := []int32{int32(pagesFile.Release())}
+	cu.Add(func() {
+		for _, fd := range pagesFDs {
+			unix.Close(int(fd))
+		}
+	})
+	for i := 0; i < o.NumBasePagesFiles; i++ {
+		baseFile, err := popRestoreFD(o)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		// The checkpoint's own pages file has the highest number.
+		pagesFDs = slices.Insert(pagesFDs, i, int32(baseFile.Release()))
+	}
 	cu.Release()
 	// //pkg/state/wire reads one byte at a time; buffer reads from
 	// pagesMetadataFile to avoid making one syscall per read. For the state
@@ -573,7 +595,7 @@ func getRestoreReadersForLocalCheckpointFiles(o *sentryapi.RestoreOpts, cpus int
 	// compressio.Reader or compressio.NewSimpleReader().
 	return stateFile,
 		stateio.NewBufioReadCloser(pagesMetadataFile),
-		stateio.NewPagesFileFDReaderDefault(int32(pagesFile.Release()), cpus),
+		stateio.NewLayeredPagesFileFDReaderDefault(pagesFDs, cpus),
 		nil
 }
 

@@ -69,6 +69,10 @@ type SaveOpts struct {
 	// Resume indicates if the statefile is used for save-resume.
 	Resume bool
 
+	// Incremental is the value of pgalloc.SaveOpts.Incremental for all memory
+	// files.
+	Incremental bool
+
 	// Autosave indicates if the statefile is used for autosave.
 	Autosave bool
 
@@ -180,7 +184,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		vfsOpts := vfs.PrepareSaveOptions{
 			ValidateMetadata: opts.ValidateMetadata,
 		}
-		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.Resume, opts.FSSaveOpts, vfsOpts, opts.GraphEngine) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts
+		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.Resume, opts.Incremental, opts.FSSaveOpts, vfsOpts, opts.GraphEngine) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts
 		opts.PagesMetadata = nil
 		opts.PagesFile = nil
 		opts.FSSaveOpts = nil

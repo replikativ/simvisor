@@ -17,12 +17,16 @@ package pgalloc
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -699,4 +703,215 @@ func TestSharedBytesDiscountsAsyncLoadTempRef(t *testing.T) {
 	if shared, pss := dst.SharedBytes(fr); shared != 0 || pss != 0 {
 		t.Errorf("SharedBytes after dropping extra references: got (%d, %d), want (0, 0)", shared, pss)
 	}
+}
+
+// TestIncrementalSave restores generations of memory files on demand from
+// incremental checkpoints of each other, changes some pages of each, and
+// checks that each has the expected contents and saves only pages it loaded.
+func TestIncrementalSave(t *testing.T) {
+	const (
+		numPages    = 512
+		generations = 12
+	)
+	pageSize := uint64(hostarch.PageSize)
+	rng := rand.New(rand.NewSource(1))
+	dir := t.TempDir()
+
+	save := func(t *testing.T, f *MemoryFile, name string) []byte {
+		t.Helper()
+		file, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0644)
+		if err != nil {
+			t.Fatalf("OpenFile: %v", err)
+		}
+		done := make(chan error, 1)
+		apfs, err := StartAsyncPagesFileSave(stateio.NewPagesFileFDWriterDefault(int32(dupTestFD(t, file))), func(err error) { done <- err })
+		if err != nil {
+			t.Fatalf("StartAsyncPagesFileSave: %v", err)
+		}
+		file.Close()
+		var metadata bytes.Buffer
+		saveErr := f.SaveTo(context.Background(), &metadata, &SaveOpts{
+			ExcludeCommittedZeroPages: true,
+			PagesFile:                 apfs,
+			Incremental:               true,
+			OwnLayer:                  uint64(f.LayerFiles().Len()),
+		})
+		apfs.MemoryFilesDone()
+		if err := errors.Join(saveErr, <-done); err != nil {
+			t.Fatalf("saving failed: %v", err)
+		}
+		return metadata.Bytes()
+	}
+	load := func(t *testing.T, metadata []byte, names []string) (*MemoryFile, error) {
+		t.Helper()
+		fds := make([]int32, 0, len(names))
+		for _, name := range names {
+			file, err := os.Open(filepath.Join(dir, name))
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			fds = append(fds, int32(dupTestFD(t, file)))
+			file.Close()
+		}
+		apfl, err := StartAsyncPagesFileLoad(stateio.NewLayeredPagesFileFDReaderDefault(fds, 1), func(error) {}, nil, AsyncPagesFileLoadOpts{OnDemand: true, Layers: uint64(len(fds))})
+		if err != nil {
+			t.Fatalf("StartAsyncPagesFileLoad: %v", err)
+		}
+		f := newSaveTestMemoryFile(t, "", false)
+		err = f.LoadFrom(context.Background(), bytes.NewReader(metadata), &LoadOpts{PagesFile: apfl})
+		apfl.MemoryFilesDone()
+		return f, err
+	}
+	page := func(t *testing.T, f *MemoryFile, fr memmap.FileRange, i uint64) []byte {
+		t.Helper()
+		start := fr.Start + i*pageSize
+		bs, err := f.MapInternal(memmap.FileRange{start, start + pageSize}, hostarch.ReadWrite)
+		if err != nil {
+			t.Fatalf("MapInternal: %v", err)
+		}
+		return bs.Head().ToSlice()
+	}
+
+	f := newSaveTestMemoryFile(t, "", false)
+	fr, err := f.Allocate(numPages*pageSize, AllocOpts{Mode: AllocateUncommitted})
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	contents := make([]byte, numPages)
+	for i := range contents {
+		contents[i] = byte(rng.Intn(4)) // 0 for some pages
+		page(t, f, fr, uint64(i))[7] = contents[i]
+	}
+	names := []string{"0"}
+	metadata := save(t, f, "0")
+	f.DecRef(fr)
+
+	for gen := 1; gen <= generations; gen++ {
+		// Siblings must not affect each other, so continue from the last.
+		var next []byte
+		var nextContents []byte
+		for sibling := 0; sibling < 3; sibling++ {
+			f, err := load(t, metadata, names)
+			if err != nil {
+				t.Fatalf("generation %d: %v", gen, err)
+			}
+			want := bytes.Clone(contents)
+			changed := make(map[uint64]struct{})
+			for n := 0; n < 20; n++ {
+				i := uint64(rng.Intn(numPages))
+				p := page(t, f, fr, i)
+				if p[7] != want[i] {
+					t.Fatalf("generation %d: page %d: got %d, want %d", gen, i, p[7], want[i])
+				}
+				if n%2 == 0 {
+					want[i] = byte(rng.Intn(4))
+					p[7] = want[i]
+					changed[i] = struct{}{}
+				}
+			}
+			i := uint64(rng.Intn(numPages))
+			f.Decommit(memmap.FileRange{fr.Start + i*pageSize, fr.Start + (i+1)*pageSize})
+			want[i] = 0
+			name := fmt.Sprintf("%d-%d", gen, sibling)
+			next, nextContents = save(t, f, name), want
+			info, err := os.Stat(filepath.Join(dir, name))
+			if err != nil {
+				t.Fatalf("Stat: %v", err)
+			}
+			if got, limit := uint64(info.Size()), uint64(len(changed))*pageSize; got > limit {
+				t.Errorf("generation %d: wrote %d bytes, want at most %d", gen, got, limit)
+			}
+			// The memory file is unchanged by saving.
+			for i := range want {
+				if got := page(t, f, fr, uint64(i))[7]; got != want[i] {
+					t.Fatalf("generation %d after saving: page %d: got %d, want %d", gen, i, got, want[i])
+				}
+			}
+			f.DecRef(fr)
+		}
+		names = append(names, fmt.Sprintf("%d-2", gen))
+		metadata, contents = next, nextContents
+	}
+
+	if _, err := load(t, metadata, names[1:]); err == nil {
+		t.Error("loading succeeded without one of the pages files")
+	}
+	swapped := slices.Clone(names)
+	swapped[2], swapped[3] = swapped[3], swapped[2]
+	if _, err := load(t, metadata, swapped); err == nil {
+		t.Error("loading succeeded with pages files in the wrong order")
+	}
+	sibling := slices.Clone(names)
+	sibling[3] = "3-0"
+	if _, err := load(t, metadata, sibling); err == nil {
+		t.Error("loading succeeded with a pages file of another checkpoint")
+	}
+	for _, i := range []int{len(names) - 1, 0} {
+		if err := os.Truncate(filepath.Join(dir, names[i]), int64(pageSize)); err != nil {
+			t.Fatalf("Truncate: %v", err)
+		}
+		if _, err := load(t, metadata, names); err == nil {
+			t.Errorf("loading succeeded although pages file %d is not complete", i)
+		}
+	}
+}
+
+// TestOnDemandLoadCompletes checks that loading on demand ends once all pages
+// have been loaded or released.
+func TestOnDemandLoadCompletes(t *testing.T) {
+	src := newSaveTestMemoryFile(t, "", false)
+	fr := allocateSaveTestPages(t, src)
+	for i := range 3 {
+		pwritePage(t, src, fr, i, 1)
+	}
+	meta, pages := saveTestPageFiles(t, src, false)
+	for _, loadFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("loadFirst=%t", loadFirst), func(t *testing.T) {
+			done := make(chan error, 1)
+			loader, err := StartAsyncPagesFileLoad(stateio.NewIOReader(bytes.NewReader(pages), 1<<20, 1, 1), func(err error) { done <- err }, nil, AsyncPagesFileLoadOpts{OnDemand: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			dst := newSaveTestMemoryFile(t, "", false)
+			mfDone := make(chan error, 1)
+			if err := dst.LoadFrom(t.Context(), bytes.NewReader(meta), &LoadOpts{PagesFile: loader, DoneCallback: func(err error) { mfDone <- err }}); err != nil {
+				t.Fatal(err)
+			}
+			loader.MemoryFilesDone()
+			if loadFirst {
+				page := memmap.FileRange{fr.Start, fr.Start + hostarch.PageSize}
+				if _, err := dst.MapInternal(page, hostarch.Read); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-done:
+				t.Fatal("loading completed although pages are missing")
+			case <-time.After(50 * time.Millisecond):
+			}
+			dst.DecRef(fr)
+			for _, c := range []chan error{mfDone, done} {
+				select {
+				case err := <-c:
+					if err != nil {
+						t.Errorf("loading failed: %v", err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("loading did not complete after all pages were released")
+				}
+			}
+			if dst.IsAsyncLoading() {
+				t.Error("MemoryFile is still loading")
+			}
+		})
+	}
+}
+
+func dupTestFD(t *testing.T, file *os.File) int {
+	t.Helper()
+	fd, err := unix.Dup(int(file.Fd()))
+	if err != nil {
+		t.Fatalf("Dup: %v", err)
+	}
+	return fd
 }

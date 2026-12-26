@@ -389,6 +389,12 @@ func NewAsyncMFLoader(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader
 }
 
 func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, timeline *timing.Timeline, pageLoadOpts pgalloc.AsyncPagesFileLoadOpts) {
+	if pageLoadOpts.OnDemand {
+		// Pages are loaded for as long as the sandbox runs, and the timer of
+		// the restore waits, by polling, until all of its timelines end.
+		timeline.End()
+		timeline = nil
+	}
 	defer timeline.End()
 	defer pagesMetadata.Close()
 	cu := cleanup.Make(func() {
@@ -437,6 +443,11 @@ func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pages
 	log.Infof("Loading metadata for %d private MemoryFiles", len(info.mfmap))
 	if err := loadPrivateMemoryFiles(ctx, pagesMetadata, info.mfmap, info.fsCheckpointed, &opts); err != nil {
 		log.Warningf("Failed to load private MemoryFiles: %v", err)
+		mfl.metadataErr = err
+		return
+	}
+	if err := apfl.CheckSize(opts.PagesFileOffset); err != nil {
+		log.Warningf("Pages file is not the one of this checkpoint: %v", err)
 		mfl.metadataErr = err
 		return
 	}

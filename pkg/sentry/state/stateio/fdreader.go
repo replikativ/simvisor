@@ -15,20 +15,183 @@
 package stateio
 
 import (
+	"crypto/sha256"
+	"errors"
+	"fmt"
 	"io"
+	"slices"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/aio"
 	"gvisor.dev/gvisor/pkg/sentry/hostfd"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
-// FDReader implements AsyncReader for a host file descriptor.
+// layerShift determines the size of the range of offsets for each file of a
+// reader that provides several.
+const layerShift = 44
+
+// maxLayerOffset is less than the size of that range, such that offsets in
+// different files are never contiguous.
+const maxLayerOffset = 1<<layerShift - 1<<16
+
+// LayerOffset returns the offset at which a reader that provides several files
+// provides offset off of the file with the given number, starting at 0.
+func LayerOffset(layer, off uint64) (uint64, error) {
+	if off >= maxLayerOffset || layer >= 1<<(63-layerShift) {
+		return 0, fmt.Errorf("offset %#x in pages file %d is too large", off, layer)
+	}
+	return layer<<layerShift | off, nil
+}
+
+// SplitLayerOffset returns the arguments of LayerOffset for its result.
+func SplitLayerOffset(off uint64) (uint64, uint64) {
+	return off >> layerShift, off & (1<<layerShift - 1)
+}
+
+// LayerFiles are host files that provide the offsets defined by LayerOffset.
+// They stay open for as long as the process runs, unless Close is called.
+type LayerFiles struct {
+	fds []int32
+
+	// ids caches the result of IDs.
+	idsMu sync.Mutex
+	ids   []LayerID
+}
+
+// LayerID identifies the contents of a file in LayerFiles.
+type LayerID struct {
+	// Size is the size of the file in bytes.
+	Size uint64
+
+	// Digest is the SHA-256 digest of layerSamples blocks of the file. This
+	// detects files that were confused, but not all changes to them.
+	Digest [sha256.Size]byte
+}
+
+const (
+	layerSamples     = 32
+	layerSampleBytes = 4096
+)
+
+// layerID returns the LayerID of a file.
+func layerID(fd int32) (LayerID, error) {
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(fd), &stat); err != nil {
+		return LayerID{}, err
+	}
+	id := LayerID{Size: uint64(stat.Size)}
+	h := sha256.New()
+	blocks := id.Size / layerSampleBytes
+	samples := min(blocks, layerSamples)
+	buf := make([]byte, layerSampleBytes)
+	for i := range samples {
+		block := i
+		if samples > 1 {
+			// Include the first and the last block.
+			block = (blocks - 1) / (samples - 1) * i
+			if i == samples-1 {
+				block = blocks - 1
+			}
+		}
+		if _, err := preadFull(fd, buf, int64(block*layerSampleBytes)); err != nil {
+			return LayerID{}, err
+		}
+		h.Write(buf)
+	}
+	h.Sum(id.Digest[:0])
+	return id, nil
+}
+
+// IDs returns the LayerIDs of the first n files in l, which must not change
+// any more.
+func (l *LayerFiles) IDs(n int) ([]LayerID, error) {
+	l.idsMu.Lock()
+	defer l.idsMu.Unlock()
+	for len(l.ids) < n {
+		id, err := layerID(l.fds[len(l.ids)])
+		if err != nil {
+			return nil, fmt.Errorf("failed to identify pages file %d: %w", len(l.ids), err)
+		}
+		l.ids = append(l.ids, id)
+	}
+	return slices.Clone(l.ids[:n]), nil
+}
+
+// Size returns the size of file i in l.
+func (l *LayerFiles) Size(i int) (uint64, error) {
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(l.fds[i]), &stat); err != nil {
+		return 0, err
+	}
+	return uint64(stat.Size), nil
+}
+
+// LayerReader is implemented by AsyncReaders that can provide LayerFiles.
+type LayerReader interface {
+	// LayerFiles returns the files that the reader reads, which stay open when
+	// the reader is closed.
+	LayerFiles() (*LayerFiles, error)
+}
+
+// Len returns the number of files in l, which may be nil.
+func (l *LayerFiles) Len() int {
+	if l == nil {
+		return 0
+	}
+	return len(l.fds)
+}
+
+// Close closes the files.
+func (l *LayerFiles) Close() error {
+	var err error
+	for _, fd := range l.fds {
+		err = errors.Join(err, unix.Close(int(fd)))
+	}
+	return err
+}
+
+// ReadAt implements io.ReaderAt.ReadAt, for the offsets defined by LayerOffset.
+func (l *LayerFiles) ReadAt(p []byte, off int64) (int, error) {
+	fd, fdOff := l.at(off)
+	return preadFull(fd, p, fdOff)
+}
+
+func preadFull(fd int32, p []byte, off int64) (int, error) {
+	done := 0
+	for done < len(p) {
+		n, err := unix.Pread(int(fd), p[done:], off+int64(done))
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return done, err
+		}
+		if n == 0 {
+			return done, io.EOF
+		}
+		done += n
+	}
+	return done, nil
+}
+
+func (l *LayerFiles) at(off int64) (int32, int64) {
+	if len(l.fds) == 1 {
+		// Allow all offsets if there is nothing to tell apart.
+		return l.fds[0], off
+	}
+	layer, fdOff := SplitLayerOffset(uint64(off))
+	return l.fds[layer], int64(fdOff)
+}
+
+// FDReader implements AsyncReader for host file descriptors.
 type FDReader struct {
 	NoRegisterClientFD
 
-	fd           int32
+	// files has at least one file.
+	files        *LayerFiles
 	maxReadBytes uint32
 	maxRanges    uint32
 
@@ -55,6 +218,14 @@ type fdRead struct {
 // - maxRanges > 0.
 // - maxParallel > 0.
 func NewFDReader(fd int32, maxReadBytes uint64, maxRanges, maxParallel int) *FDReader {
+	return NewLayeredFDReader([]int32{fd}, maxReadBytes, maxRanges, maxParallel)
+}
+
+// NewLayeredFDReader is like NewFDReader, but the returned FDReader provides
+// all of the given files at the offsets defined by LayerOffset.
+//
+// Preconditions: As for NewFDReader, and len(fds) > 0.
+func NewLayeredFDReader(fds []int32, maxReadBytes uint64, maxRanges, maxParallel int) *FDReader {
 	if maxReadBytes <= 0 {
 		panic("invalid maxReadBytes")
 	}
@@ -65,7 +236,7 @@ func NewFDReader(fd int32, maxReadBytes uint64, maxRanges, maxParallel int) *FDR
 		panic("invalid maxParallel")
 	}
 	return &FDReader{
-		fd:           fd,
+		files:        &LayerFiles{fds: fds},
 		maxReadBytes: uint32(min(maxReadBytes, uint64(linux.MAX_RW_COUNT))),
 		maxRanges:    uint32(min(maxRanges, hostfd.MaxReadWriteIov)),
 		q:            aio.NewGoQueue(maxParallel),
@@ -77,7 +248,21 @@ func NewFDReader(fd int32, maxReadBytes uint64, maxRanges, maxParallel int) *FDR
 // Close implements AsyncReader.Close.
 func (r *FDReader) Close() error {
 	r.q.Destroy()
-	return unix.Close(int(r.fd))
+	return r.files.Close()
+}
+
+// LayerFiles implements LayerReader.LayerFiles.
+func (r *FDReader) LayerFiles() (*LayerFiles, error) {
+	l := &LayerFiles{}
+	for _, fd := range r.files.fds {
+		newFD, err := unix.Dup(int(fd))
+		if err != nil {
+			l.Close()
+			return nil, err
+		}
+		l.fds = append(l.fds, int32(newFD))
+	}
+	return l, nil
 }
 
 // MaxReadBytes implements AsyncReader.MaxReadBytes.
@@ -97,7 +282,8 @@ func (r *FDReader) MaxParallel() int {
 
 // AddRead implements AsyncReader.AddRead.
 func (r *FDReader) AddRead(id int, off int64, _ DestinationFile, _ memmap.FileRange, dstMap []byte) {
-	aio.Read(r.q, uint64(id), r.fd, off, dstMap)
+	fd, fdOff := r.files.at(off)
+	aio.Read(r.q, uint64(id), fd, fdOff, dstMap)
 	r.inflight[id] = fdRead{
 		off:   off,
 		total: uint64(len(dstMap)),
@@ -107,7 +293,8 @@ func (r *FDReader) AddRead(id int, off int64, _ DestinationFile, _ memmap.FileRa
 
 // AddReadv implements AsyncReader.AddReadv.
 func (r *FDReader) AddReadv(id int, off int64, total uint64, _ DestinationFile, _ []memmap.FileRange, dstMaps []unix.Iovec) {
-	aio.Readv(r.q, uint64(id), r.fd, off, dstMaps)
+	fd, fdOff := r.files.at(off)
+	aio.Readv(r.q, uint64(id), fd, fdOff, dstMaps)
 	r.inflight[id] = fdRead{
 		off:   off,
 		total: total,
@@ -152,10 +339,11 @@ retry:
 				inflight.off += int64(n)
 				inflight.done = done
 				inflight.dst = inflight.dst.DropFirst(n)
+				fd, fdOff := r.files.at(inflight.off)
 				if inflight.dst.Mapping != nil {
-					aio.Read(r.q, aioC.ID, r.fd, inflight.off, inflight.dst.Mapping)
+					aio.Read(r.q, aioC.ID, fd, fdOff, inflight.dst.Mapping)
 				} else {
-					aio.Readv(r.q, aioC.ID, r.fd, inflight.off, inflight.dst.Iovecs)
+					aio.Readv(r.q, aioC.ID, fd, fdOff, inflight.dst.Iovecs)
 				}
 				// Since r.q is an aio.GoQueue, aio.Read/Readv() =>
 				// aio.GoQueue.Add() allows the enqueued read to execute

@@ -254,6 +254,9 @@ type restorer struct {
 	// restorer.restore() returns.
 	background bool
 
+	// If onDemand is true, pagesFile is read for as long as the sandbox runs.
+	onDemand bool
+
 	// mainMF is the main MemoryFile of the sandbox.
 	// It is created as soon as possible, and may be restored to as soon as
 	// the first container is restored, which is earlier than when the sandbox's
@@ -758,7 +761,26 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 	k.IncCheckpointGenOnRestore()
 
 	if pageLoadResult != nil {
-		if err := <-pageLoadResult; err != nil {
+		var err error
+		if r.onDemand {
+			// Restore is complete without waiting for pages that may never be
+			// needed, but the sandbox can't continue if loading one fails.
+			select {
+			case err = <-pageLoadResult:
+			default:
+				l := r.cm.l
+				go func() {
+					if err := <-pageLoadResult; err != nil {
+						log.Warningf("Killing the sandbox after loading memory on demand failed: %v", err)
+						k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+						l.stopIfKilled()
+					}
+				}()
+			}
+		} else {
+			err = <-pageLoadResult
+		}
+		if err != nil {
 			fail(fmt.Errorf("async MemoryFile loading failed: %w", err))
 			return
 		}

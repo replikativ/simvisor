@@ -57,6 +57,12 @@ func NewPagesFileFDReaderDefault(fd int32, cpus int) *FDReader {
 	return NewPagesFileFDReader(fd, pagesFileFDDefaultMaxReadBytes, pagesFileFDReads(cpus))
 }
 
+// NewLayeredPagesFileFDReaderDefault is like NewPagesFileFDReaderDefault, but
+// reads several pages files, at the offsets defined by LayerOffset.
+func NewLayeredPagesFileFDReaderDefault(fds []int32, cpus int) *FDReader {
+	return NewLayeredFDReader(fds, pagesFileFDDefaultMaxReadBytes, pagesFileFDDefaultMaxReadBytes>>hostarch.PageShift, pagesFileFDReads(cpus))
+}
+
 // NewPagesFileFDWriter returns a FDWriter that writes a pages file to the
 // given host file descriptor. It takes ownership of the file descriptor. See
 // NewFDWriter for preconditions on the file descriptor.

@@ -182,6 +182,7 @@ go_library(
         "evictable_range_set.go",
         "memacct_set.go",
         "memory_file_mutex.go",
+        "layer.go",
         "pgalloc.go",
         "pgalloc_unsafe.go",
         "save_restore.go",

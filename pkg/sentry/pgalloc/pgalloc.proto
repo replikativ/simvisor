@@ -35,6 +35,19 @@ message MemAcctRangeProto {
   bool known_committed = 5;
 }
 
+message BaseRangeProto {
+  uint64 start = 1;
+  uint64 end = 2;
+  // Offset as defined by stateio.LayerOffset.
+  uint64 offset = 3;
+}
+
+message BaseFileProto {
+  // As in stateio.LayerID.
+  uint64 size = 1;
+  bytes digest = 2;
+}
+
 message ChunkInfoProto {
   bool huge = 1;
 }
@@ -54,4 +67,12 @@ message MemoryFileMetadataProto {
   repeated FileRangeProto unwaste_small = 6;
   repeated FileRangeProto unwaste_huge = 7;
   map<uint64, uint64> subreleased = 8;
+  // Incremental checkpoints (version 2) only. The checkpoint's own pages file
+  // is number own_layer, and base_ranges are the committed pages whose
+  // contents are in a pages file with a lower number, which belongs to an
+  // earlier checkpoint.
+  uint64 own_layer = 9;
+  repeated BaseRangeProto base_ranges = 10;
+  // The pages files with lower numbers, if there are base_ranges.
+  repeated BaseFileProto base_files = 11;
 }

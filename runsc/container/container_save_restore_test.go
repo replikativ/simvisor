@@ -111,7 +111,7 @@ func TestSignalUnkillablePolicyRestore(t *testing.T) {
 				}
 				defer cont2.Destroy()
 
-				if err := cont2.Restore(&testConf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+				if err := cont2.Restore(&testConf, dir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 					t.Fatalf("error restoring container: %v", err)
 				}
 
@@ -200,7 +200,7 @@ func TestSignalUnkillablePolicyRestore(t *testing.T) {
 				}
 				defer cont2.Destroy()
 
-				if err := cont2.Restore(&testConf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+				if err := cont2.Restore(&testConf, dir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 					t.Fatalf("error restoring container: %v", err)
 				}
 
@@ -327,7 +327,7 @@ func testCheckpointRestore(t *testing.T, conf *config.Config, opts sandbox.Check
 	}
 	defer cont2.Destroy()
 
-	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring container: %v", err)
 	}
 
@@ -381,7 +381,7 @@ func testCheckpointRestore(t *testing.T, conf *config.Config, opts sandbox.Check
 	}
 	defer cont3.Destroy()
 
-	if err := cont3.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont3.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring container: %v", err)
 	}
 
@@ -422,6 +422,155 @@ func TestCheckpointRestore(t *testing.T) {
 						return testutil.NewSpecWithArgs("bash", "-c", script)
 					})
 				})
+			}
+		})
+	}
+}
+
+// TestIncrementalCheckpointRestore takes incremental checkpoints of
+// containers that were restored on demand, and verifies that each
+// container continues where the checkpoint was taken, with unchanged memory.
+func TestIncrementalCheckpointRestore(t *testing.T) {
+	// Skip overlay because test requires writing to host file.
+	for name, conf := range configs(t, true /* noOverlay */) {
+		t.Run(name, func(t *testing.T) {
+			baseDir := makeTempDir(t, "incremental-checkpoint")
+			outputPath := filepath.Join(baseDir, "output")
+			outputFile, err := createWriteableOutputFile(outputPath)
+			if err != nil {
+				t.Fatalf("creating output file: %v", err)
+			}
+			defer outputFile.Close()
+			// The shell keeps data in memory. Each line has the next number and
+			// the checksum of the data.
+			script := fmt.Sprintf("data=$(head -c 6000000 /dev/urandom | base64 -w0); i=0; while true; do echo $i $(echo $data | md5sum) >> %q; sleep 0.1; i=$((i+1)); done", outputPath)
+			spec := testutil.NewSpecWithArgs("bash", "-c", script)
+			bundleDir := setupBundle(t, conf, spec)
+
+			// waitForLines waits for more lines, and verifies all.
+			numLines := 0
+			waitForLines := func() {
+				t.Helper()
+				want := numLines + 3
+				if err := testutil.Poll(func() error {
+					out, err := os.ReadFile(outputPath)
+					if err != nil {
+						return err
+					}
+					lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+					if len(lines) < want {
+						return fmt.Errorf("got %d lines, want %d", len(lines), want)
+					}
+					first := strings.Fields(lines[0])
+					for i, line := range lines[:len(lines)-1] {
+						if got := strings.Fields(line); len(got) != 3 || got[0] != strconv.Itoa(i) || got[1] != first[1] {
+							t.Fatalf("line %d is %q after %q", i, line, lines[0])
+						}
+					}
+					numLines = len(lines)
+					return nil
+				}, 30*time.Second); err != nil {
+					t.Fatalf("waiting for output: %v", err)
+				}
+			}
+			// checkpoint returns a directory with a checkpoint and links to the
+			// pages files of those in earlier.
+			checkpoint := func(cont *Container, name string, opts sandbox.CheckpointOpts, earlier ...string) string {
+				t.Helper()
+				dir := filepath.Join(baseDir, name)
+				if err := os.Mkdir(dir, 0777); err != nil {
+					t.Fatalf("creating checkpoint directory: %v", err)
+				}
+				opts.Compression = statefile.CompressionLevelNone
+				if err := cont.Checkpoint(conf, dir, opts); err != nil {
+					t.Fatalf("checkpoint %q failed: %v", name, err)
+				}
+				for i, e := range earlier {
+					if err := os.Link(filepath.Join(e, checkpointfiles.PagesFileName), filepath.Join(dir, checkpointfiles.BasePagesFileName(i))); err != nil {
+						t.Fatalf("linking pages file: %v", err)
+					}
+				}
+				return dir
+			}
+			pagesSize := func(dir string) int64 {
+				t.Helper()
+				info, err := os.Stat(filepath.Join(dir, checkpointfiles.PagesFileName))
+				if err != nil {
+					t.Fatalf("stating pages file: %v", err)
+				}
+				return info.Size()
+			}
+			restore := func(dir string, onDemand bool) (*Container, error) {
+				t.Helper()
+				cont := newContainer(t, conf, spec, bundleDir, nil)
+				// Restoring on demand doesn't wait for pages in any case.
+				if err := cont.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, onDemand, nil /* networkArgs */); err != nil {
+					return cont, err
+				}
+				return cont, cont.WaitRestore()
+			}
+
+			cont := startContainer(t, conf, spec, bundleDir, nil)
+			waitForLines()
+			full := checkpoint(cont, "full", sandbox.CheckpointOpts{})
+			if err := cont.Destroy(); err != nil {
+				t.Fatalf("destroying container: %v", err)
+			}
+
+			var second, third, fourth string
+			for i, dir := range []*string{&second, &third, &fourth} {
+				earlier := []string{full, second, third}[:i+1]
+				cont, err = restore(earlier[i], true /* onDemand */)
+				if err != nil {
+					t.Fatalf("restoring checkpoint %d: %v", i, err)
+				}
+				waitForLines()
+				*dir = checkpoint(cont, fmt.Sprintf("incremental-%d", i), sandbox.CheckpointOpts{Incremental: true}, earlier...)
+				if err := cont.Destroy(); err != nil {
+					t.Fatalf("destroying container: %v", err)
+				}
+				if got, limit := pagesSize(*dir), pagesSize(full)/2; got > limit {
+					t.Errorf("incremental checkpoint %d has %d bytes of pages, want at most %d", i, got, limit)
+				}
+			}
+
+			if _, err := restore(fourth, false /* onDemand */); err == nil {
+				t.Errorf("restoring an incremental checkpoint without loading on demand succeeded")
+			}
+			// Exchange two of the earlier pages files.
+			base := func(i int) string { return filepath.Join(fourth, checkpointfiles.BasePagesFileName(i)) }
+			if err := unix.Renameat2(unix.AT_FDCWD, base(1), unix.AT_FDCWD, base(2), unix.RENAME_EXCHANGE); err != nil {
+				t.Fatalf("exchanging pages files: %v", err)
+			}
+			if _, err := restore(fourth, true /* onDemand */); err == nil {
+				t.Errorf("restoring with wrong pages files succeeded")
+			}
+			// Use the pages file of another checkpoint, which has more pages.
+			if err := os.Mkdir(filepath.Join(baseDir, "mixed"), 0777); err != nil {
+				t.Fatalf("creating checkpoint directory: %v", err)
+			}
+			for name, dir := range map[string]string{
+				checkpointfiles.StateFileName:         full,
+				checkpointfiles.PagesMetadataFileName: full,
+				checkpointfiles.PagesFileName:         full,
+			} {
+				if err := testutil.Copy(filepath.Join(dir, name), filepath.Join(baseDir, "mixed", name)); err != nil {
+					t.Fatalf("copying checkpoint: %v", err)
+				}
+			}
+			mixed := filepath.Join(baseDir, "mixed", checkpointfiles.PagesFileName)
+			if err := os.Truncate(mixed, pagesSize(full)+int64(os.Getpagesize())); err != nil {
+				t.Fatalf("extending pages file: %v", err)
+			}
+			if _, err := restore(filepath.Dir(mixed), true /* onDemand */); err == nil {
+				t.Errorf("restoring with a pages file that is too large succeeded")
+			}
+			// They don't matter to checkpoints that don't need them.
+			if err := os.Link(base(0), filepath.Join(full, checkpointfiles.BasePagesFileName(0))); err != nil {
+				t.Fatalf("linking pages file: %v", err)
+			}
+			if _, err := restore(full, false /* onDemand */); err != nil {
+				t.Errorf("restoring a complete checkpoint failed: %v", err)
 			}
 		})
 	}
@@ -498,7 +647,7 @@ func TestCheckpointRestoreClocks(t *testing.T) {
 				t.Fatalf("error creating container: %v", err)
 			}
 			defer cont2.Destroy()
-			if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+			if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 				t.Fatalf("error restoring container: %v", err)
 			}
 			if err := waitForFileExist(afterPath); err != nil {
@@ -603,7 +752,7 @@ func TestBackgroundRestorePageLoadFailureDoesNotWaitForPostRestore(t *testing.T)
 	restored := newContainer(t, conf, restoreSpec, setupBundle(t, conf, restoreSpec), func(args *Args) {
 		args.ID = containerID
 	})
-	if err := restored.Restore(conf, imagePath, sandbox.DirectIOOff, true /* background */, nil /* networkArgs */); err != nil {
+	if err := restored.Restore(conf, imagePath, sandbox.DirectIOOff, true /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 		t.Fatalf("starting background restore: %v", err)
 	}
 
@@ -618,6 +767,85 @@ func TestBackgroundRestorePageLoadFailureDoesNotWaitForPostRestore(t *testing.T)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("page load failure was not reported while the post-restore hook was blocked")
+	}
+}
+
+// TestOnDemandRestorePageLoadFailure tests that restoring fails if pages that
+// are needed before it completes can't be loaded.
+func TestOnDemandRestorePageLoadFailure(t *testing.T) {
+	baseDir := makeTempDir(t, "on-demand-restore-page-load-failure")
+	tmpfsPath := filepath.Join(baseDir, "tmpfs")
+	if err := os.Mkdir(tmpfsPath, 0777); err != nil {
+		t.Fatalf("creating tmpfs mount directory: %v", err)
+	}
+	blockPath := filepath.Join(baseDir, "block-restore-hook")
+	if err := unix.Mkfifo(blockPath, 0666); err != nil {
+		t.Fatalf("creating restore hook FIFO: %v", err)
+	}
+	hookPath := filepath.Join(baseDir, "hook.sh")
+	hook := fmt.Sprintf("#!/bin/sh\nif [ \"${GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE}\" = restore ]; then\n  read value < %q\n  cat %q > /dev/null\nfi\n", blockPath, filepath.Join(tmpfsPath, "private-pages"))
+	if err := os.WriteFile(hookPath, []byte(hook), 0777); err != nil {
+		t.Fatalf("writing restore hook: %v", err)
+	}
+	imagePath := filepath.Join(baseDir, "image")
+	if err := os.Mkdir(imagePath, 0777); err != nil {
+		t.Fatalf("creating checkpoint directory: %v", err)
+	}
+
+	spec, conf := sleepSpecConf(t)
+	conf.HostFifo = config.HostFifoOpen
+	addTmpfsMount(spec, "page-load-failure", tmpfsPath, tmpfsPath)
+	cont := startContainer(t, conf, spec, setupBundle(t, conf, spec), nil)
+	privateFile := filepath.Join(tmpfsPath, "private-pages")
+	if ws, err := execute(conf, cont, "/bin/cp", "/bin/sh", privateFile); err != nil || ws.ExitStatus() != 0 {
+		t.Fatalf("populating private tmpfs: status %v, error %v", ws, err)
+	}
+	containerID := cont.ID
+	checkpointOpts := sandbox.CheckpointOpts{
+		Compression:                statefile.CompressionLevelNone,
+		Resume:                     true,
+		SaveRestoreExecArgv:        hookPath,
+		SaveRestoreExecTimeout:     controlapi.DefaultSaveRestoreExecTimeout,
+		SaveRestoreExecContainerID: containerID,
+	}
+	if err := cont.Checkpoint(conf, imagePath, checkpointOpts); err != nil {
+		t.Fatalf("checkpointing container: %v", err)
+	}
+	if err := cont.Destroy(); err != nil {
+		t.Fatalf("destroying checkpointed container: %v", err)
+	}
+
+	restoreSpec, _ := sleepSpecConf(t)
+	addTmpfsMount(restoreSpec, "page-load-failure", tmpfsPath, tmpfsPath)
+	restored := newContainer(t, conf, restoreSpec, setupBundle(t, conf, restoreSpec), func(args *Args) {
+		args.ID = containerID
+	})
+	if err := restored.Restore(conf, imagePath, sandbox.DirectIOOff, true /* background */, true /* onDemand */, nil /* networkArgs */); err != nil {
+		t.Fatalf("starting on-demand restore: %v", err)
+	}
+
+	// Remove the pages once the hook waits, and then let it read them.
+	block, err := os.OpenFile(blockPath, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("opening restore hook FIFO: %v", err)
+	}
+	defer block.Close()
+	if err := os.Truncate(filepath.Join(imagePath, checkpointfiles.PagesFileName), 0); err != nil {
+		t.Fatalf("truncating pages file: %v", err)
+	}
+	// This fails if the sandbox needed one of the pages before.
+	_, _ = block.WriteString("go\n")
+	restoreResult := make(chan error, 1)
+	go func() {
+		restoreResult <- restored.WaitRestore()
+	}()
+	select {
+	case err := <-restoreResult:
+		if err == nil {
+			t.Fatal("waiting for restore succeeded after a page load failure")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("page load failure was not reported")
 	}
 }
 
@@ -795,7 +1023,7 @@ func TestCheckpointRestoreHostname(t *testing.T) {
 			}
 			defer cont2.Destroy()
 
-			if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false, nil); err != nil {
+			if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false, false, nil); err != nil {
 				t.Fatalf("error restoring: %v", err)
 			}
 
@@ -900,7 +1128,7 @@ func TestCheckpointRestoreHostFS(t *testing.T) {
 			cont2 := newContainer(t, conf2, spec2, setupBundle(t, conf2, spec2), func(args *Args) {
 				args.ID = cont.ID
 			})
-			if err := cont2.Restore(conf2, dir1, sandbox.DirectIOOff, false, nil); err != nil {
+			if err := cont2.Restore(conf2, dir1, sandbox.DirectIOOff, false, false, nil); err != nil {
 				t.Fatalf("error restoring: %v", err)
 			}
 			tc.afterRestore(t, conf2, cont2)
@@ -1025,7 +1253,7 @@ func testCheckpointRestoreHostinet(t *testing.T, conf *config.Config, app string
 		t.Fatalf("error creating container: %v", err)
 	}
 	defer cont2.Destroy()
-	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring container: %v", err)
 	}
 	if !cont2.Sandbox.Restored {
@@ -1187,7 +1415,7 @@ func TestCheckpointHostinetRestoreNetworkMismatch(t *testing.T) {
 		t.Fatalf("error creating container: %v", err)
 	}
 	defer cont2.Destroy()
-	err = cont2.Restore(&restoreConf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
+	err = cont2.Restore(&restoreConf, dir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */)
 	if err == nil {
 		t.Fatalf("restore with mismatched network type succeeded, want error")
 	}
@@ -1295,7 +1523,7 @@ func TestCheckpointRestoreExecKilled(t *testing.T) {
 	}
 	defer cont2.Destroy()
 
-	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring container: %v", err)
 	}
 
@@ -1353,7 +1581,7 @@ func TestCheckpointRestoreHostSocket(t *testing.T) {
 		args.ID = cont.ID
 		args.PassFiles = map[int]*os.File{5: remote}
 	})
-	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring container: %v", err)
 	}
 	if newHostFD := passedHostFD(t, cont2, 5); newHostFD == oldHostFD {
@@ -1464,7 +1692,7 @@ func TestCheckpointRestoreCreateMountPoint(t *testing.T) {
 	}
 	defer cont2.Destroy()
 
-	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring container: %v", err)
 	}
 
@@ -1542,7 +1770,7 @@ func TestCheckpointRestoreInodeNumbers(t *testing.T) {
 		t.Fatalf("error creating container: %v", err)
 	}
 	defer cont2.Destroy()
-	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring container: %v", err)
 	}
 
@@ -1658,7 +1886,7 @@ func TestCheckpointRestoreOverlayInodeNumbers(t *testing.T) {
 	}
 
 	cont2 := newContainer(t, conf, spec, bundleDir, func(args *Args) { args.ID = cont.ID })
-	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring container: %v", err)
 	}
 
@@ -1790,7 +2018,7 @@ func testCheckpointRestoreFileTypeChanged(t *testing.T, fileAccess config.FileAc
 		t.Fatalf("error creating container: %v", err)
 	}
 	defer cont2.Destroy()
-	err = cont2.Restore(conf, imageDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
+	err = cont2.Restore(conf, imageDir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */)
 	if err == nil {
 		t.Fatalf("restore after replacing directory %q with a regular file succeeded, want error", workDir)
 	}
@@ -2074,7 +2302,7 @@ func TestCheckpointRestoreHostBoundUDS(t *testing.T) {
 						t.Fatalf("os.OpenFile(%q) failed: %v", socketPath, err)
 					}
 					defer pin.Close()
-					err = cont.Restore(&restoreConf, imageDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
+					err = cont.Restore(&restoreConf, imageDir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */)
 					if err == nil {
 						t.Fatalf("restore passed, want an error with %q", tc.wantRestoreErr)
 					}
@@ -2092,7 +2320,7 @@ func TestCheckpointRestoreHostBoundUDS(t *testing.T) {
 					}
 					return
 				}
-				if err := cont.Restore(&restoreConf, imageDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+				if err := cont.Restore(&restoreConf, imageDir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 					t.Fatalf("error restoring container: %v", err)
 				}
 				sendFromHost(fmt.Sprintf("restore-%d", i))
@@ -2441,7 +2669,7 @@ func TestUsageDiskBackedOverlay(t *testing.T) {
 	cont2 := newContainer(t, conf, spec, bundleDir, func(args *Args) {
 		args.CheckpointDirPath = dir
 	})
-	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring container: %v", err)
 	}
 	waitForGuestFiles(t, conf, cont2, file)
@@ -2567,7 +2795,7 @@ func TestSplitFSCheckpointRestore(t *testing.T) {
 			}
 			defer cont2.Destroy()
 
-			if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+			if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 				t.Fatalf("error restoring container: %v", err)
 			}
 
@@ -2876,7 +3104,7 @@ func TestPartialSplitFSCheckpointRestore(t *testing.T) {
 			cont2 := newContainer(t, conf, spec, bundleDir, func(args *Args) {
 				args.CheckpointDirPath = checkpointDir
 			})
-			if err := cont2.Restore(conf, checkpointDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+			if err := cont2.Restore(conf, checkpointDir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 				t.Fatalf("error restoring container: %v", err)
 			}
 
@@ -2976,7 +3204,7 @@ func TestSplitFSCheckpointRestoreOnlyFS(t *testing.T) {
 				contRestore := newContainer(t, conf, spec, bundleDir, func(args *Args) {
 					args.FSRestoreImagePaths = []string{onlyFSDir}
 				})
-				if err := contRestore.Restore(conf, sentryOnlyDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+				if err := contRestore.Restore(conf, sentryOnlyDir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 					t.Fatalf("error restoring container with isolated fs checkpoint: %v", err)
 				}
 
@@ -2989,7 +3217,7 @@ func TestSplitFSCheckpointRestoreOnlyFS(t *testing.T) {
 				contRestore := newContainer(t, conf, spec, bundleDir, func(args *Args) {
 					args.FSRestoreImagePaths = []string{filepath.Join(onlyFSDir, tc.wantPrefix)}
 				})
-				if err := contRestore.Restore(conf, sentryOnlyDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+				if err := contRestore.Restore(conf, sentryOnlyDir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 					t.Fatalf("error restoring container with explicit <dir>/<prefix> fs checkpoint: %v", err)
 				}
 
@@ -3130,7 +3358,7 @@ func TestCheckpointRestoreTUN(t *testing.T) {
 			}
 			defer cont2.Destroy()
 
-			if err := cont2.Restore(conf, checkpointDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+			if err := cont2.Restore(conf, checkpointDir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 				t.Fatalf("error restoring container: %v", err)
 			}
 
@@ -3172,7 +3400,7 @@ func TestCheckpointRestoreTUN(t *testing.T) {
 			}
 			defer cont3.Destroy()
 
-			if err := cont3.Restore(conf, checkpointDir2, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+			if err := cont3.Restore(conf, checkpointDir2, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 				t.Fatalf("error restoring container a second time: %v", err)
 			}
 
@@ -3374,7 +3602,7 @@ func (e *splitFSTestEnv) restore(t *testing.T, imagePath string, mutateArgs func
 	restoreOne := func(spec *specs.Spec, mutateArgs func(*Args)) *Container {
 		t.Helper()
 		c := newContainer(t, e.conf, spec, newBundleDir(t, spec), mutateArgs)
-		if err := c.Restore(e.conf, imagePath, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+		if err := c.Restore(e.conf, imagePath, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 			t.Fatalf("error restoring container: %v", err)
 		}
 		return c
@@ -3626,7 +3854,7 @@ func runAdjustedTSCTest(t *testing.T, conf *config.Config, count int, offsetCycl
 	}
 	defer cont2.Destroy()
 
-	if err := cont2.Restore(conf, dir1, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont2.Restore(conf, dir1, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring second container: %v", err)
 	}
 
@@ -3671,7 +3899,7 @@ func runAdjustedTSCTest(t *testing.T, conf *config.Config, count int, offsetCycl
 	}
 	defer cont3.Destroy()
 
-	if err := cont3.Restore(conf, dir2, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont3.Restore(conf, dir2, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring third container: %v", err)
 	}
 
@@ -3930,7 +4158,7 @@ func runActiveWorkloadChain(t *testing.T, conf *config.Config, overlay string, i
 		}
 		curCont = nextCont
 
-		if err := curCont.Restore(&restoreConf, ckptDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+		if err := curCont.Restore(&restoreConf, ckptDir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
 			t.Fatalf("hop %d Restore (saveEngine=%s, restoreEngine=%s): %v\nworkload log:\n%s", hopIdx, hop.saveEngine, hop.restoreEngine, err, readWorkloadLog())
 		}
 
