@@ -1254,6 +1254,10 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 			}
 		}
 		for pseg.Ok() && pseg.Start() < vsegAR.End {
+			if !vseg.Range().IsSupersetOf(pseg.Range()) {
+				// pmas of different vmas may have been merged.
+				pseg = mm.pmas.Isolate(pseg, vseg.Range())
+			}
 			pma := pseg.ValuePtr()
 			if vma.mappable == nil && pma.huge && !mm.isPMACopyOnWriteLocked(vseg, pseg) {
 				psegAR := pseg.Range().Intersect(vsegAR)

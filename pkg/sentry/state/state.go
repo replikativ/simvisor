@@ -23,6 +23,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
@@ -73,6 +74,10 @@ type SaveOpts struct {
 	// files.
 	Incremental bool
 
+	// If RebaseFile is not nil, later incremental checkpoints refer to this
+	// one. RebaseFile is the file that PagesFile writes, opened for reading.
+	RebaseFile *fd.FD
+
 	// Autosave indicates if the statefile is used for autosave.
 	Autosave bool
 
@@ -114,6 +119,10 @@ func (opts *SaveOpts) Close() error {
 	if opts.PagesFile != nil {
 		err = errors.Join(err, opts.PagesFile.Close())
 		opts.PagesFile = nil
+	}
+	if opts.RebaseFile != nil {
+		err = errors.Join(err, opts.RebaseFile.Close())
+		opts.RebaseFile = nil
 	}
 	if opts.FSSaveOpts != nil {
 		err = errors.Join(err, opts.FSSaveOpts.Close())
@@ -184,9 +193,10 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		vfsOpts := vfs.PrepareSaveOptions{
 			ValidateMetadata: opts.ValidateMetadata,
 		}
-		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.Resume, opts.Incremental, opts.FSSaveOpts, vfsOpts, opts.GraphEngine) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts
+		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.Resume, opts.Incremental, opts.RebaseFile, opts.FSSaveOpts, vfsOpts, opts.GraphEngine) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.RebaseFile, opts.FSSaveOpts
 		opts.PagesMetadata = nil
 		opts.PagesFile = nil
+		opts.RebaseFile = nil
 		opts.FSSaveOpts = nil
 	}
 

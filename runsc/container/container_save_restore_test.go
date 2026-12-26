@@ -427,8 +427,8 @@ func TestCheckpointRestore(t *testing.T) {
 	}
 }
 
-// TestIncrementalCheckpointRestore takes incremental checkpoints of
-// containers that were restored on demand, and verifies that each
+// TestIncrementalCheckpointRestore takes incremental checkpoints of a running
+// container and of one that was restored on demand, and verifies that each
 // container continues where the checkpoint was taken, with unchanged memory.
 func TestIncrementalCheckpointRestore(t *testing.T) {
 	// Skip overlay because test requires writing to host file.
@@ -512,26 +512,57 @@ func TestIncrementalCheckpointRestore(t *testing.T) {
 
 			cont := startContainer(t, conf, spec, bundleDir, nil)
 			waitForLines()
-			full := checkpoint(cont, "full", sandbox.CheckpointOpts{})
+			full := checkpoint(cont, "full", sandbox.CheckpointOpts{Resume: true, Rebase: true})
+			waitForLines()
+			second := checkpoint(cont, "second", sandbox.CheckpointOpts{Resume: true, Rebase: true, Incremental: true}, full)
+			waitForLines()
+			// The container keeps the pages files, but can't change them, even by
+			// opening them again.
+			fds, err := filepath.Glob(fmt.Sprintf("/proc/%d/fd/*", cont.Sandbox.Pid.Load()))
+			if err != nil {
+				t.Fatalf("listing file descriptors: %v", err)
+			}
+			kept := 0
+			for _, fd := range fds {
+				if name, err := os.Readlink(fd); err != nil || filepath.Base(name) != checkpointfiles.PagesFileName {
+					continue
+				}
+				kept++
+				if f, err := os.OpenFile(fd, os.O_RDWR, 0); !errors.Is(err, unix.EROFS) {
+					t.Errorf("opening pages file %q for writing: got error %v, want EROFS", fd, err)
+					f.Close()
+				}
+			}
+			if kept != 2 {
+				t.Errorf("container keeps %d pages files, want 2", kept)
+			}
+			third := checkpoint(cont, "third", sandbox.CheckpointOpts{Incremental: true}, full, second)
 			if err := cont.Destroy(); err != nil {
 				t.Fatalf("destroying container: %v", err)
 			}
 
-			var second, third, fourth string
-			for i, dir := range []*string{&second, &third, &fourth} {
-				earlier := []string{full, second, third}[:i+1]
-				cont, err = restore(earlier[i], true /* onDemand */)
-				if err != nil {
-					t.Fatalf("restoring checkpoint %d: %v", i, err)
+			cont, err = restore(third, true /* onDemand */)
+			if err != nil {
+				t.Fatalf("restoring from running container's checkpoint: %v", err)
+			}
+			waitForLines()
+			fourth := checkpoint(cont, "fourth", sandbox.CheckpointOpts{Incremental: true}, full, second, third)
+			if err := cont.Destroy(); err != nil {
+				t.Fatalf("destroying container: %v", err)
+			}
+			for _, dir := range []string{second, third, fourth} {
+				if got, limit := pagesSize(dir), pagesSize(full)/2; got > limit {
+					t.Errorf("incremental checkpoint %q has %d bytes of pages, want at most %d", dir, got, limit)
 				}
-				waitForLines()
-				*dir = checkpoint(cont, fmt.Sprintf("incremental-%d", i), sandbox.CheckpointOpts{Incremental: true}, earlier...)
-				if err := cont.Destroy(); err != nil {
-					t.Fatalf("destroying container: %v", err)
-				}
-				if got, limit := pagesSize(*dir), pagesSize(full)/2; got > limit {
-					t.Errorf("incremental checkpoint %d has %d bytes of pages, want at most %d", i, got, limit)
-				}
+			}
+
+			cont, err = restore(fourth, true /* onDemand */)
+			if err != nil {
+				t.Fatalf("restoring from restored container's checkpoint: %v", err)
+			}
+			waitForLines()
+			if err := cont.Destroy(); err != nil {
+				t.Fatalf("destroying container: %v", err)
 			}
 
 			if _, err := restore(fourth, false /* onDemand */); err == nil {

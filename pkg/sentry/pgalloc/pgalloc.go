@@ -212,6 +212,17 @@ type MemoryFile struct {
 	// there is none. layer is protected by mu, and immutable.
 	layer *checkpointLayer `state:"nosave"`
 
+	// unchanged are pages that have not changed since layer was saved.
+	// unchanged is protected by mu.
+	unchanged pageSet `state:"nosave"`
+
+	// tracksChanges is true if layer is not nil.
+	tracksChanges atomicbitops.Bool `state:"nosave"`
+
+	// savedRanges are the ranges of the layer that SaveTo saved, if it was
+	// called with SaveOpts.Rebase.
+	savedRanges []baseRange `state:"nosave"`
+
 	// asyncLoadTempRefs tracks ranges on which AsyncPagesFileLoad currently
 	// holds a temporary reference.
 	//
@@ -785,6 +796,11 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	defer func() {
+		if err == nil {
+			f.unchanged.remove(fr)
+		}
+	}()
 
 	if f.destroyed {
 		return memmap.FileRange{}, linuxerr.ENOMEM
@@ -1147,6 +1163,7 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.unchanged.remove(fr)
 	f.memAcct.MutateFullRange(fr, func(maseg memAcctIterator) bool {
 		ma := maseg.ValuePtr()
 		if ma.knownCommitted {
@@ -1247,9 +1264,14 @@ func (f *MemoryFile) decommitOrManuallyZero(fr memmap.FileRange) {
 //
 // Preconditions: At least one reference must be held on all pages in fr.
 func (f *MemoryFile) HasUniqueRef(fr memmap.FileRange) bool {
-	hasUniqueRef := true
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	return f.hasUniqueRefLocked(fr)
+}
+
+// Preconditions: f.mu must be locked. Otherwise as for HasUniqueRef.
+func (f *MemoryFile) hasUniqueRefLocked(fr memmap.FileRange) bool {
+	hasUniqueRef := true
 	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
 		unfree := &f.unfreeSmall
 		if chunk.huge {

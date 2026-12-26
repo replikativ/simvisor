@@ -56,6 +56,10 @@ type Checkpoint struct {
 	// incremental indicates whether memory that did not change since the last
 	// checkpoint is left out of this one.
 	incremental bool
+
+	// rebase indicates whether later incremental checkpoints of a container
+	// that is left running refer to this one.
+	rebase bool
 }
 
 // Name implements subcommands.Command.Name.
@@ -80,7 +84,8 @@ func (c *Checkpoint) SetFlags(f *flag.FlagSet) {
 	f.Var(newCheckpointCompressionValue(statefile.CompressionLevelDefault, &c.compression), "compression", "compress checkpoint image on disk. Values: none|flate-best-speed.")
 	f.BoolVar(&c.excludeCommittedZeroPages, "exclude-committed-zero-pages", true, "exclude committed zero-filled pages from checkpoint")
 	f.BoolVar(&c.direct, "direct", false, "use O_DIRECT for writing checkpoint pages file")
-	f.BoolVar(&c.incremental, "incremental", false, "after restore --on-demand, save only memory that changed since; restoring the checkpoint also needs the pages files of that checkpoint, as base_<n>.img")
+	f.BoolVar(&c.incremental, "incremental", false, "after restore --on-demand or checkpoint --rebase, save only memory that changed since; restoring the checkpoint also needs the pages files of that checkpoint, as base_<n>.img")
+	f.BoolVar(&c.rebase, "rebase", false, "with --leave-running, let later --incremental checkpoints save only what changes after this one; restoring them also needs the pages file of this checkpoint and those that it needs, as base_<n>.img")
 	f.StringVar(&c.cudaCheckpointPath, "cuda-checkpoint-path", "", "path to the cuda-checkpoint binary in the container")
 	f.BoolVar(&c.cudaCheckpointSequential, "cuda-checkpoint-sequential", false, "run cuda-checkpoint sequentially in the container")
 	f.StringVar(&c.saveRestoreExecArgv, "save-restore-exec-argv", "", "argv (split by spaces) for a save/restore binary that's automatically executed in the sandbox before saving and after restoring. If the execution fails, the save/restore process will fail.")
@@ -118,6 +123,10 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		util.Fatalf("loading container: %v", err)
 	}
 
+	if c.rebase && (!c.leaveRunning || c.direct || c.compression.Level() != statefile.CompressionLevelNone || len(c.splitFSCheckpointPaths.targets) != 0) {
+		util.Fatalf("--rebase needs --leave-running and --compression=none, and can't be used with --direct or split filesystem checkpoints")
+	}
+
 	if c.imagePath == "" {
 		util.Fatalf("image-path flag must be provided")
 	}
@@ -131,6 +140,7 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		Resume:                     c.leaveRunning,
 		Direct:                     c.direct,
 		Incremental:                c.incremental,
+		Rebase:                     c.rebase,
 		ExcludeCommittedZeroPages:  c.excludeCommittedZeroPages,
 		CudaCheckpointPath:         c.cudaCheckpointPath,
 		CudaCheckpointSequential:   c.cudaCheckpointSequential,
