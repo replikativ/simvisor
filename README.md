@@ -1,3 +1,11 @@
+> [!WARNING]
+> **This is an experimental fork of [gVisor](https://github.com/google/gvisor),
+> maintained by [replikativ](https://github.com/replikativ). It is not an
+> official gVisor release, and is not affiliated with or endorsed by Google.**
+> See [LAYERS.md](LAYERS.md) for what it changes. Unless you need that, use
+> gVisor itself. Please report problems with this fork
+> [here](https://github.com/replikativ/gvisor/issues), not to the gVisor project.
+
 ![gVisor](g3doc/logo.png)
 
 [![Build status](https://badge.buildkite.com/3b159f20b9830461a71112566c4171c0bdfd2f980a8e4c0ae6.svg?branch=master)](https://buildkite.com/gvisor/pipeline)
