@@ -58,7 +58,8 @@ func (mm *MemoryManager) InvalidateUnsavable(ctx context.Context, invalidated ma
 }
 
 // TrackWrites makes private memory copy-on-write, as if by Fork, and marks it
-// as unchanged in the MemoryFile until it is written to.
+// as unchanged in the MemoryFile until it is written to. If unmapLayers is true,
+// mm.as doesn't map earlier checkpoints when it returns.
 //
 // Preconditions:
 //   - Private memory has not changed since the checkpoint that mm.mf was
@@ -66,9 +67,12 @@ func (mm *MemoryManager) InvalidateUnsavable(ctx context.Context, invalidated ma
 //   - TrackWrites is called for all other MemoryManagers that might map the same
 //     private memory for writing without copy-on-write; since Fork makes shared
 //     memory copy-on-write, there are none.
-func (mm *MemoryManager) TrackWrites() {
+func (mm *MemoryManager) TrackWrites(unmapLayers bool) {
 	mm.activeMu.Lock()
 	defer mm.activeMu.Unlock()
+	if unmapLayers && mm.mf.MapsLayers() {
+		mm.unmapASLocked(mm.applicationAddrRange())
+	}
 	if mm.hasPinned {
 		// Pinned pages may be written to at any time.
 		return

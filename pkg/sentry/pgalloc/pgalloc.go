@@ -219,6 +219,9 @@ type MemoryFile struct {
 	// tracksChanges is true if layer is not nil.
 	tracksChanges atomicbitops.Bool `state:"nosave"`
 
+	// mapsLayers is true if application address spaces may map pages files.
+	mapsLayers atomicbitops.Bool `state:"nosave"`
+
 	// savedRanges are the ranges of the layer that SaveTo saved, if it was
 	// called with SaveOpts.Rebase.
 	savedRanges []baseRange `state:"nosave"`
