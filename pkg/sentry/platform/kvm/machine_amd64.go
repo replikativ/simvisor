@@ -393,6 +393,9 @@ func checkUserRegs(regs *arch.Registers, info *linux.SignalInfo) bool {
 		nonCanonical(regs.Rip, int32(unix.SIGSEGV), info)
 	case !ring0.IsCanonical(regs.Rsp):
 		nonCanonical(regs.Rsp, int32(unix.SIGBUS), info)
+	case regs.Cs == uint64(ring0.Ucode32) && regs.Rip > 0xffffffff:
+		// iret to a 32-bit segment would fault in ring 0.
+		nonCanonical(regs.Rip, int32(unix.SIGSEGV), info)
 	case !ring0.IsCanonical(regs.Fs_base):
 		nonCanonical(regs.Fs_base, int32(unix.SIGBUS), info)
 	case !ring0.IsCanonical(regs.Gs_base):
@@ -445,7 +448,18 @@ func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 	c.userVector = vector
 
 	switch vector {
-	case ring0.Syscall, ring0.SyscallInt80:
+	case ring0.SyscallInt80:
+		// There are no 32-bit system calls. As on systrap, change the number so
+		// that it isn't taken for one of the 64-bit system calls.
+		regs := switchOpts.Registers
+		regs.Orig_rax = regs.Rax + 0x86000000
+		regs.Rax = ^uint64(unix.ENOSYS) + 1
+		return hostarch.NoAccess, nil
+
+	case ring0.Syscall:
+		// The entry code doesn't save the code segment, which may be left from
+		// an exception in 32-bit mode.
+		switchOpts.Registers.Cs = uint64(ring0.Ucode64)
 		// Fast path: system call executed.
 		return hostarch.NoAccess, nil
 

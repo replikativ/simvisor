@@ -33,13 +33,19 @@ import (
 const (
 	// initRegsRipAdjustment is the size of the syscall instruction.
 	initRegsRipAdjustment = 2
+
+	// user32CS is the selector of the 32-bit user code segment on Linux. An
+	// application can switch to it without help from the kernel.
+	user32CS = 0x23
 )
 
 // resetSysemuRegs sets up emulation registers.
 //
 // This should be called prior to calling sysemu.
 func (s *subprocess) resetSysemuRegs(regs *arch.Registers) {
-	regs.Cs = s.sysmsgInitRegs.Cs
+	if regs.Cs != user32CS {
+		regs.Cs = s.sysmsgInitRegs.Cs
+	}
 	regs.Ss = s.sysmsgInitRegs.Ss
 	regs.Ds = s.sysmsgInitRegs.Ds
 	regs.Es = s.sysmsgInitRegs.Es

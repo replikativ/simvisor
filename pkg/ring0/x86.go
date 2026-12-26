@@ -223,6 +223,8 @@ func (d *SegmentDescriptor) set(base, limit uint32, dpl int, flags SegmentDescri
 func (d *SegmentDescriptor) setCode32(base, limit uint32, dpl int) {
 	d.set(base, limit, dpl,
 		SegmentDescriptorDB|
+			SegmentDescriptorAccess|
+			SegmentDescriptorWrite| // Readable, for code segments.
 			SegmentDescriptorExecute|
 			SegmentDescriptorSystem)
 }
@@ -237,7 +239,9 @@ func (d *SegmentDescriptor) setCode64(base, limit uint32, dpl int) {
 
 func (d *SegmentDescriptor) setData(base, limit uint32, dpl int) {
 	d.set(base, limit, dpl,
-		SegmentDescriptorWrite|
+		SegmentDescriptorDB| // 32-bit stack pointer in 32-bit mode.
+			SegmentDescriptorAccess|
+			SegmentDescriptorWrite|
 			SegmentDescriptorSystem)
 }
 

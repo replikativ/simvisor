@@ -60,10 +60,10 @@ func (k *Kernel) init(maxCPUs int) {
 
 	// Setup the IDT, which is uniform.
 	for v, handler := range handlers {
-		// Allow Breakpoint and Overflow to be called from all
+		// Allow Breakpoint, Overflow and int 0x80 to be called from all
 		// privilege levels.
 		dpl := 0
-		if v == Breakpoint || v == Overflow {
+		if v == Breakpoint || v == Overflow || v == SyscallInt80 {
 			dpl = 3
 		}
 		// Note that we set all traps to use the interrupt stack, this
@@ -282,13 +282,17 @@ func (c *CPU) SwitchToUser(switchOpts SwitchOpts) (vector Vector) {
 	regs := switchOpts.Registers
 	regs.Eflags &= ^uint64(UserFlagsClear)
 	regs.Eflags |= UserFlagsSet
-	regs.Cs = uint64(Ucode64) // Required for iret.
-	regs.Ss = uint64(Udata)   // Ditto.
+	regs.Ss = uint64(Udata) // Required for iret.
 
 	// Perform the switch.
 	needIRET := uint64(0)
 	if switchOpts.FullRestore {
 		needIRET = 1
+	}
+	if regs.Cs == uint64(Ucode32) {
+		needIRET = 1 // sysret returns to 64-bit mode.
+	} else {
+		regs.Cs = uint64(Ucode64) // Required for iret.
 	}
 	vector = doSwitchToUser(c, regs, switchOpts.FloatingPointState.BytePointer(), userCR3, needIRET) // escapes: no.
 	return
