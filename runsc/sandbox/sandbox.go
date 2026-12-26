@@ -684,7 +684,7 @@ func (d DirectIO) String() string {
 }
 
 // Restore sends the restore call for a container in the sandbox.
-func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, imagePath string, directIO DirectIO, background bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
+func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, imagePath string, directIO DirectIO, background, onDemand bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
 	waitRegisteredMetrics := s.fetchRegisteredMetrics()
 	if err := hostsettings.Handle(conf); err != nil {
 		return fmt.Errorf("host settings: %w (use --host-settings=ignore to bypass)", err)
@@ -705,6 +705,7 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 
 	opt := sentryapi.RestoreOpts{
 		Background:     background,
+		OnDemand:       onDemand,
 		SplitFSRestore: s.FSRestore,
 	}
 	defer func() {
@@ -888,12 +889,33 @@ func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, ima
 	// and we must pass them in.
 	if pmf, err := openCheckpointFile(dirFD, imagePath, checkpointfiles.PagesMetadataFileName, unix.O_RDONLY); err == nil {
 		opt.FilePayload.Files = append(opt.FilePayload.Files, pmf)
+		if opt.OnDemand {
+			if directIO == DirectIOOn {
+				return fmt.Errorf("--on-demand can't be used with --direct-io=on")
+			}
+			// Memory is shared with other sandboxes through the page cache.
+			directIO = DirectIOOff
+		}
 		pf, err := openPagesFile(dirFD, imagePath, directIO)
 		if err != nil {
 			return fmt.Errorf("opening pages file %q failed: %w", path.Join(imagePath, checkpointfiles.PagesFileName), err)
 		}
 		opt.FilePayload.Files = append(opt.FilePayload.Files, pf)
 		opt.HavePagesFile = true
+		// An incremental checkpoint also needs the pages files of the
+		// checkpoints that it is based on, and can only be restored on demand.
+		for opt.OnDemand {
+			name := checkpointfiles.BasePagesFileName(opt.NumBasePagesFiles)
+			bf, err := openCheckpointFile(dirFD, imagePath, name, unix.O_RDONLY)
+			if errors.Is(err, unix.ENOENT) {
+				break
+			}
+			if err != nil {
+				return fmt.Errorf("opening pages file %q failed: %w", path.Join(imagePath, name), err)
+			}
+			opt.FilePayload.Files = append(opt.FilePayload.Files, bf)
+			opt.NumBasePagesFiles++
+		}
 	} else if !errors.Is(err, unix.ENOENT) {
 		return fmt.Errorf("opening pages metadata file %q failed: %w", path.Join(imagePath, checkpointfiles.PagesMetadataFileName), err)
 	} else {
@@ -2298,6 +2320,7 @@ type CheckpointOpts struct {
 	Compression               statefile.CompressionLevel
 	Resume                    bool
 	Direct                    bool
+	Incremental               bool
 	ExcludeCommittedZeroPages bool
 	CudaCheckpointPath        string
 	CudaCheckpointSequential  bool
@@ -2342,6 +2365,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		Metadata:                       opts.Compression.ToMetadata(),
 		AppMFExcludeCommittedZeroPages: opts.ExcludeCommittedZeroPages,
 		Resume:                         opts.Resume,
+		Incremental:                    opts.Incremental,
 		CudaCheckpointPath:             opts.CudaCheckpointPath,
 		CudaCheckpointSequential:       opts.CudaCheckpointSequential,
 		SplitFSCheckpointPaths:         bundles,
@@ -2415,7 +2439,6 @@ func setCheckpointOptsFilesForLocalCheckpoint(conf *config.Config, imagePath str
 	}
 	opt.FilePayload.Files = files
 	opt.HavePagesFile = len(files) > 1
-
 	if len(bundles) > 0 {
 		cleanLocalFiles := cleanup.Make(func() {
 			for _, f := range files {

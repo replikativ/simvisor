@@ -1099,7 +1099,11 @@ func (pseg pmaIterator) internalMappingsOfLocked(ar hostarch.AddrRange) (safemem
 // reading.
 func (pseg pmaIterator) internalMappingsUncached() bool {
 	mf, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile)
-	return ok && mf.IsAsyncLoading() && pseg.Range().Length() > asyncLoadMapUnit
+	if !ok {
+		return false
+	}
+	unit := mf.AsyncLoadUnit()
+	return unit != 0 && uint64(pseg.Range().Length()) > unit
 }
 
 func (pseg pmaIterator) fileRange() memmap.FileRange {

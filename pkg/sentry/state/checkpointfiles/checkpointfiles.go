@@ -16,7 +16,10 @@
 // checkpointed to multiple files in a directory rather than to an opaque FD.
 package checkpointfiles
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 // Files common to both full and filesystem checkpoints:
 const (
@@ -55,4 +58,13 @@ func PrefixFileName(prefix, name string) string {
 		return prefix + name
 	}
 	return prefix + "_" + name
+}
+
+// BasePagesFileName returns the name of the file in an image-path directory
+// that is the pages file with number i, starting at 0 with the oldest, of the
+// checkpoints that an incremental checkpoint is based on. If a sandbox was
+// restored from base pages files 0 to n-1 and PagesFileName, then the latter
+// is base pages file n of an incremental checkpoint of that sandbox.
+func BasePagesFileName(i int) string {
+	return fmt.Sprintf("base_%d.img", i)
 }
