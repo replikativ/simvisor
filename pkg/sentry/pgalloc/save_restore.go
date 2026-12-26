@@ -16,12 +16,15 @@ package pgalloc
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
 	"runtime"
+	"slices"
+	"sort"
 	"sync/atomic"
 	"time"
 
@@ -120,7 +123,7 @@ func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
 }
 
 func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) error {
-	if pb.Version != 1 {
+	if pb.Version != 1 && pb.Version != 2 {
 		return fmt.Errorf("unsupported MemoryFileMetadataProto version %d", pb.Version)
 	}
 	f.subreleased = make(map[uint64]uint64, len(pb.Subreleased))
@@ -184,11 +187,160 @@ type SaveOpts struct {
 	// returns, so SaveTo() may leave zero pages that are already committed on
 	// the host in place rather than decommit them.
 	ExitAfterSaving bool
+
+	// If Incremental is true and f was restored on demand, pages that did not
+	// change since are saved as references to the pages files of that checkpoint, rather than loaded and
+	// written again.
+	Incremental bool
+
+	// OwnLayer is the number of the pages file that is being written: 0
+	// unless Incremental is true, and otherwise the number of pages files
+	// that the application memory file was restored from.
+	OwnLayer uint64
+}
+
+// baseRange is a range of pages whose contents are at offset off, as defined
+// by stateio.LayerOffset, of the pages files that a MemoryFile was restored
+// from.
+type baseRange struct {
+	memmap.FileRange
+	off uint64
+}
+
+// unloadedRanges returns all ranges that have not been loaded, in order. It
+// waits for loads that have been started.
+//
+// Preconditions: Nothing may access or release pages of f concurrently.
+func (f *MemoryFile) unloadedRanges() ([]baseRange, error) {
+	amfl := f.asyncPageLoad.Load()
+	if amfl == nil {
+		return nil, nil
+	}
+	for {
+		var (
+			brs     []baseRange
+			started memmap.FileRange
+		)
+		amfl.pf.mu.Lock()
+		for ulseg := amfl.unloaded.FirstSegment(); ulseg.Ok(); ulseg = ulseg.NextSegment() {
+			if ulseg.ValuePtr().started {
+				started = ulseg.Range()
+				break
+			}
+			brs = append(brs, baseRange{ulseg.Range(), ulseg.ValuePtr().off})
+		}
+		amfl.pf.mu.Unlock()
+		if started.Length() == 0 {
+			return brs, amfl.pf.err()
+		}
+		if err := amfl.awaitLoad(started); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// unchangedRanges returns the ranges of loaded pages that still, or again,
+// have the contents that they had in f.layer, in no particular order. unloaded
+// are the pages that have not been loaded.
+//
+// Preconditions: Nothing may access pages of f concurrently.
+//
+// +checklocks:f.mu
+func (f *MemoryFile) unchangedRanges(unloaded []baseRange) []baseRange {
+	const maxJobBytes = 1 << 20
+
+	// Only look at pages that are allocated, since reading others would commit
+	// them.
+	var jobs []baseRange
+	for _, br := range f.layer.ranges {
+		for maseg := f.memAcct.LowerBoundSegment(br.Start); maseg.Ok() && maseg.Start() < br.End; maseg = maseg.NextSegment() {
+			splitByBase(unloaded, br.Intersect(maseg.Range()), func(fr memmap.FileRange, isUnloaded bool, _ uint64) {
+				if isUnloaded {
+					return
+				}
+				for fr.Length() != 0 {
+					job := memmap.FileRange{fr.Start, min(fr.End, fr.Start+maxJobBytes)}
+					jobs = append(jobs, baseRange{job, br.off + (job.Start - br.Start)})
+					fr.Start = job.End
+				}
+			})
+		}
+	}
+	ar := f.layer.files
+
+	results := make([][]baseRange, len(jobs))
+	var (
+		next atomicbitops.Int64
+		wg   sync.WaitGroup
+	)
+	for range min(len(jobs), runtime.GOMAXPROCS(0), 8) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, maxJobBytes)
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(jobs) {
+					return
+				}
+				job := jobs[i]
+				old := buf[:job.Length()]
+				if _, err := ar.ReadAt(old, int64(job.off)); err != nil {
+					// The pages will be saved again instead.
+					log.Warningf("Reading earlier pages file at %#x failed: %v", job.off, err)
+					continue
+				}
+				done := uint64(0)
+				f.forEachMappingSlice(job.FileRange, func(bs []byte) {
+					for len(bs) != 0 {
+						if bytes.Equal(bs[:hostarch.PageSize], old[done:][:hostarch.PageSize]) {
+							start := job.Start + done
+							if n := len(results[i]); n != 0 && results[i][n-1].End == start {
+								results[i][n-1].End += hostarch.PageSize
+							} else {
+								results[i] = append(results[i], baseRange{memmap.FileRange{start, start + hostarch.PageSize}, job.off + done})
+							}
+						}
+						bs = bs[hostarch.PageSize:]
+						done += hostarch.PageSize
+					}
+				})
+			}
+		}()
+	}
+	wg.Wait()
+	return slices.Concat(results...)
+}
+
+// splitByBase calls fn on the parts of fr in order, with inBase set for those
+// that are in brs, which must be sorted and must not overlap.
+func splitByBase(brs []baseRange, fr memmap.FileRange, fn func(part memmap.FileRange, inBase bool, off uint64)) {
+	i := sort.Search(len(brs), func(i int) bool { return brs[i].End > fr.Start })
+	for ; i < len(brs) && brs[i].Start < fr.End; i++ {
+		in := fr.Intersect(brs[i].FileRange)
+		if fr.Start < in.Start {
+			fn(memmap.FileRange{fr.Start, in.Start}, false, 0)
+		}
+		fn(in, true, brs[i].off+(in.Start-brs[i].Start))
+		fr.Start = in.End
+	}
+	if fr.Length() != 0 {
+		fn(fr, false, 0)
+	}
 }
 
 // SaveTo writes f's state to the given stream.
 func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) error {
-	if err := f.AwaitLoadAll(); err != nil {
+	var base []baseRange
+	if files := f.LayerFiles(); opts.Incremental && opts.PagesFile != nil && files != nil {
+		if layers := uint64(files.Len()); layers != opts.OwnLayer {
+			return fmt.Errorf("MemoryFile refers to %d pages files, expected %d", layers, opts.OwnLayer)
+		}
+		var err error
+		if base, err = f.unloadedRanges(); err != nil {
+			return fmt.Errorf("previous async page loading failed: %w", err)
+		}
+	} else if err := f.AwaitLoadAll(); err != nil {
 		return fmt.Errorf("previous async page loading failed: %w", err)
 	}
 
@@ -199,6 +351,20 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		f.mu.Unlock()
 		runtime.Gosched()
 		f.mu.Lock()
+	}
+	if opts.Incremental && opts.PagesFile != nil && f.layer != nil {
+		// Released pages are no longer waiting to be loaded.
+		var err error
+		if base, err = f.unloadedRanges(); err != nil {
+			return fmt.Errorf("previous async page loading failed: %w", err)
+		}
+	}
+	if opts.Incremental && opts.PagesFile != nil && f.layer != nil {
+		timeCompareStart := gohacks.Nanotime()
+		unchanged := f.unchangedRanges(base)
+		base = append(base, unchanged...)
+		slices.SortFunc(base, func(a, b baseRange) int { return cmp.Compare(a.Start, b.Start) })
+		log.Infof("MemoryFile(%p): found %d ranges of loaded but unchanged pages in %s", f, len(unchanged), time.Duration(gohacks.Nanotime()-timeCompareStart))
 	}
 
 	// Ensure that there are no pending evictions.
@@ -250,9 +416,11 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		hostHoleBytes           uint64
 		queuedPageBytes         uint64
 	)
+	var savedBase []*pgallocpb.BaseRangeProto
+	savedBaseBytes := uint64(0)
 	asyncWritePages := func(fr memmap.FileRange) {}
 	if amfs != nil {
-		asyncWritePages = func(fr memmap.FileRange) {
+		asyncWriteOwnPages := func(fr memmap.FileRange) {
 			amount := fr.Length()
 			queuedPageBytes += amount
 			amfs.pf.mu.Lock()
@@ -263,6 +431,20 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 			amfs.pf.saveOff += amount
 			amfs.pf.mu.Unlock()
 			amfs.pf.stStatus.Notify(apsSTPending)
+		}
+		asyncWritePages = func(fr memmap.FileRange) {
+			splitByBase(base, fr, func(part memmap.FileRange, inBase bool, off uint64) {
+				if !inBase {
+					asyncWriteOwnPages(part)
+					return
+				}
+				savedBaseBytes += part.Length()
+				savedBase = append(savedBase, &pgallocpb.BaseRangeProto{
+					Start:  part.Start,
+					End:    part.End,
+					Offset: off,
+				})
+			})
 		}
 	}
 
@@ -403,7 +585,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 	f.commitSeq = 0
 	maseg := f.memAcct.FirstSegment()
 	unscannedStart := uint64(0)
-	scanRange := func(fr memmap.FileRange, wasCommitted bool) {
+	scanLoadedRange := func(fr memmap.FileRange, wasCommitted bool) {
 		if fr.Length() == 0 {
 			return
 		}
@@ -440,6 +622,17 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 			f.mu.Unlock()
 			f.mu.Lock()
 			return true
+		})
+	}
+	scanRange := func(fr memmap.FileRange, wasCommitted bool) {
+		splitByBase(base, fr, func(part memmap.FileRange, inBase bool, _ uint64) {
+			if !inBase {
+				scanLoadedRange(part, wasCommitted)
+				return
+			}
+			// Pages files contain only non-zero pages.
+			alreadyCommittedBytes += part.Length()
+			maseg = updateAddRange(maseg, part, wasCommitted, true /* nowCommitted */)
 		})
 	}
 	scanPossiblyCommittedRange := func(fr memmap.FileRange) error {
@@ -527,12 +720,27 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 
 	// Save metadata.
 	timeMetadataStart := gohacks.Nanotime()
-	if amfs != nil && queuedPageBytes != f.knownCommittedBytes {
+	if amfs != nil && queuedPageBytes+savedBaseBytes != f.knownCommittedBytes {
 		// MemoryFiles share a pages file, so a mismatch shifts the
 		// PagesFileOffset used to restore every subsequent MemoryFile.
-		return fmt.Errorf("async page save queued %d bytes, but metadata describes %d bytes", queuedPageBytes, f.knownCommittedBytes)
+		return fmt.Errorf("async page save queued %d bytes, but metadata describes %d bytes", queuedPageBytes+savedBaseBytes, f.knownCommittedBytes)
 	}
 	pb := f.exportMetadataProto()
+	if opts.OwnLayer != 0 {
+		if len(savedBase) != 0 {
+			ids, err := f.layer.files.IDs(int(opts.OwnLayer))
+			if err != nil {
+				return err
+			}
+			for _, id := range ids {
+				pb.BaseFiles = append(pb.BaseFiles, &pgallocpb.BaseFileProto{Size: id.Size, Digest: id.Digest[:]})
+			}
+		}
+		pb.Version = 2
+		pb.OwnLayer = opts.OwnLayer
+		pb.BaseRanges = savedBase
+		log.Infof("MemoryFile(%p): incremental save as pages file %d: %d bytes written, %d bytes in %d ranges of earlier pages files", f, opts.OwnLayer, queuedPageBytes, savedBaseBytes, len(savedBase))
+	}
 	data, err := proto.Marshal(pb)
 	if err != nil {
 		return fmt.Errorf("failed to marshal metadata: %w", err)
@@ -1168,6 +1376,20 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 	if err := f.importMetadataProto(&pb); err != nil {
 		return fmt.Errorf("failed to import metadata: %w", err)
 	}
+	base, err := importBaseRanges(&pb, opts.PagesFile)
+	if err != nil {
+		return err
+	}
+	// The end of the pages file if it is read for as long as f exists, such
+	// that it matters whether it is complete.
+	var layerFiles *stateio.LayerFiles
+	ownSize := uint64(math.MaxUint64)
+	if opts.PagesFile != nil && opts.PagesFile.layerFiles != nil {
+		layerFiles = opts.PagesFile.layerFiles
+		if ownSize, err = layerFiles.Size(int(pb.OwnLayer)); err != nil {
+			return fmt.Errorf("failed to get size of pages file: %w", err)
+		}
+	}
 	chunks := f.chunksLoad()
 	mfTimeline.Reached("metadata loaded")
 	log.Infof("MemoryFile(%p): loaded metadata in %s", f, time.Duration(gohacks.Nanotime()-timeMetadataStart))
@@ -1257,14 +1479,7 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 				// empty (async page loading for this MemoryFile finished
 				// before we got here, possibly because the MemoryFile was
 				// empty), we have to do so instead.
-				amfl.minUnloaded.Store(math.MaxUint64)
-				amfl.pf.amfls.Remove(amfl)
-				amfl.f.asyncPageLoad.Store(nil)
-				amfl.timeline.End()
-				if amfl.doneCallback != nil {
-					amfl.doneCallback(nil)
-					amfl.doneCallback = nil
-				}
+				amfl.retireLocked()
 			}
 		}()
 	}
@@ -1273,6 +1488,7 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 	wr := wire.Reader{Reader: r}
 	timePagesStart := gohacks.Nanotime()
 	minUnloadedInit := false
+	var ranges []baseRange
 	for maseg := f.memAcct.FirstSegment(); maseg.Ok(); maseg = maseg.NextSegment() {
 		if !maseg.ValuePtr().knownCommitted {
 			continue
@@ -1289,12 +1505,35 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 				minUnloadedInit = true
 				amfl.minUnloaded.Store(maFR.Start)
 			}
+			var layerErr error
 			amfl.pf.mu.Lock()
-			amfl.unloaded.InsertRange(maFR, aplUnloadedInfo{
-				off: opts.PagesFileOffset,
+			splitByBase(base, maFR, func(part memmap.FileRange, inBase bool, off uint64) {
+				if layerErr != nil {
+					return
+				}
+				if !inBase {
+					off = opts.PagesFileOffset
+					opts.PagesFileOffset += part.Length()
+					if layerFiles != nil {
+						if opts.PagesFileOffset > ownSize {
+							layerErr = fmt.Errorf("pages file has only %d bytes, it is not complete", ownSize)
+							return
+						}
+						if _, layerErr = stateio.LayerOffset(pb.OwnLayer, opts.PagesFileOffset-1); layerErr != nil {
+							return
+						}
+						off, _ = stateio.LayerOffset(pb.OwnLayer, off)
+						ranges = append(ranges, baseRange{part, off})
+					}
+				} else {
+					ranges = append(ranges, baseRange{part, off})
+				}
+				amfl.unloaded.InsertRange(part, aplUnloadedInfo{off: off})
 			})
 			amfl.pf.mu.Unlock()
-			opts.PagesFileOffset += amount
+			if layerErr != nil {
+				return layerErr
+			}
 			amfl.pf.lfStatus.Notify(aplLFPending)
 		} else {
 			// Verify header.
@@ -1331,6 +1570,9 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 			usage.MemoryAccounting.Inc(amount, maseg.ValuePtr().kind, maseg.ValuePtr().memCgID)
 		}
 	}
+	if layerFiles != nil {
+		f.setLayer(&checkpointLayer{files: layerFiles, ranges: ranges})
+	}
 	durPages := time.Duration(gohacks.Nanotime() - timePagesStart)
 	if amfl != nil {
 		log.Infof("MemoryFile(%p): loaded page file offsets in %s; async loading %d bytes", f, durPages, f.knownCommittedBytes)
@@ -1358,6 +1600,15 @@ type AsyncPagesFileLoad struct {
 	// If throttled is true, a read of pages without waiters starts only when
 	// no other read is in flight.
 	throttled atomicbitops.Bool
+
+	// onDemand and layers are as in AsyncPagesFileLoadOpts. They are
+	// immutable.
+	onDemand bool
+	layers   uint64
+
+	// layerFiles are the files that ar reads if pages are loaded on demand and
+	// ar provides them, or nil. layerFiles is immutable.
+	layerFiles *stateio.LayerFiles
 
 	// lfStatus communicates MemoryFile.LoadFrom() state to the async page
 	// loader goroutine.
@@ -1547,6 +1798,15 @@ type AsyncPagesFileLoadOpts struct {
 	// If Throttled is true, reads of pages without waiters are throttled
 	// until AsyncPagesFileLoad.Unthrottle() is called.
 	Throttled bool
+
+	// If OnDemand is true, only pages with waiters are read. Loading
+	// continues until all pages have been loaded or released, which may be
+	// never.
+	OnDemand bool
+
+	// Layers is the number of pages files that the reader provides, at the
+	// offsets defined by stateio.LayerOffset. 0 means 1.
+	Layers uint64
 }
 
 // StartAsyncPagesFileLoad constructs asynchronous loading state for the pages
@@ -1557,6 +1817,14 @@ func StartAsyncPagesFileLoad(ar stateio.AsyncReader, doneCallback func(error), t
 		ar.Close()
 		return nil, fmt.Errorf("stateio.AsyncReader.MaxReadBytes() (%d) must be at least one page)", ar.MaxReadBytes())
 	}
+	var layerFiles *stateio.LayerFiles
+	if lr, ok := ar.(stateio.LayerReader); ok && opts.OnDemand {
+		var err error
+		if layerFiles, err = lr.LayerFiles(); err != nil {
+			ar.Close()
+			return nil, fmt.Errorf("failed to keep pages files: %w", err)
+		}
+	}
 	// Cap maxParallel due to the uint32 range of bitmap.Bitmap.
 	maxParallel := min(ar.MaxParallel(), 1<<30)
 	apfl := &AsyncPagesFileLoad{
@@ -1566,6 +1834,9 @@ func StartAsyncPagesFileLoad(ar stateio.AsyncReader, doneCallback func(error), t
 		ar:               ar,
 		maxReadBytes:     maxReadBytes,
 		throttled:        atomicbitops.FromBool(opts.Throttled),
+		onDemand:         opts.OnDemand,
+		layers:           max(opts.Layers, 1),
+		layerFiles:       layerFiles,
 		qavail:           maxParallel,
 		opsBusy:          bitmap.New(uint32(maxParallel)),
 		ops:              make([]aplOp, maxParallel),
@@ -1605,6 +1876,28 @@ func (apfl *AsyncPagesFileLoad) MemoryFilesDone() {
 // failed permanently.
 func (f *MemoryFile) IsAsyncLoading() bool {
 	return f.asyncPageLoad.Load() != nil
+}
+
+// onDemandLoadUnit is the size of the ranges that are loaded when a page in
+// them is first accessed, if pages are loaded on demand.
+const onDemandLoadUnit = 128 << 10
+
+// asyncLoadUnit is the same if pages are also loaded in the background.
+const asyncLoadUnit = 32 << 20
+
+// AsyncLoadUnit bounds the ranges for which callers should request mappings
+// at once, in order to avoid unnecessarily long waits. It is 0 if async page
+// loading is not in progress.
+func (f *MemoryFile) AsyncLoadUnit() uint64 {
+	amfl := f.asyncPageLoad.Load()
+	switch {
+	case amfl == nil:
+		return 0
+	case amfl.pf.onDemand:
+		return onDemandLoadUnit
+	default:
+		return asyncLoadUnit
+	}
 }
 
 // AwaitLoadAll blocks until async page loading has completed. If async page
@@ -1675,6 +1968,10 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 	}
 	apfl.mu.Unlock()
 	if pending {
+		if apfl.onDemand {
+			// The loader goroutine may be waiting for work.
+			apfl.lfStatus.Notify(aplLFPending)
+		}
 		if logAwaitedLoads {
 			log.Infof("MemoryFile(%p): awaitLoad goid %d start: %v (%d bytes)", amfl.f, goid.Get(), fr, fr.Length())
 		}
@@ -2004,7 +2301,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 		apfl.mu.Unlock()
 		// Fill remaining queue with reads for pages with no waiters.
 		throttled := apfl.throttled.Load()
-		if apfl.canEnqueue() && (!throttled || (apfl.qavail == maxParallel && apfl.curOp == nil)) {
+		if !apfl.onDemand && apfl.canEnqueue() && (!throttled || (apfl.qavail == maxParallel && apfl.curOp == nil)) {
 			apfl.amflsMu.Lock()
 			// Unawaited loads from earlier MemoryFiles are prioritized over
 			// unawaited loads from later MemoryFiles. Callers of
@@ -2077,6 +2374,16 @@ func (apfl *AsyncPagesFileLoad) main() {
 				continue
 			}
 			if ev&aplLFDone != 0 {
+				if apfl.onDemand {
+					// Every page that is still unloaded can be requested
+					// until the sandbox exits.
+					if apfl.retireReleased() {
+						// aplLFDone remains set, so wait for aplLFPending
+						// specifically.
+						apfl.lfStatus.WaitFor(aplLFPending)
+						continue
+					}
+				}
 				// Successfully completed all loading for all MemoryFiles.
 				durTotal := time.Duration(gohacks.Nanotime() - timeStart)
 				apfl.mu.Lock()
@@ -2157,14 +2464,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 			// accurately if insertions into amfl.unloaded are complete.
 			if amfl.lfDone {
 				if amfl.unloaded.IsEmpty() {
-					amfl.minUnloaded.Store(math.MaxUint64)
-					apfl.amfls.Remove(amfl)
-					amfl.f.asyncPageLoad.Store(nil)
-					amfl.timeline.End()
-					if amfl.doneCallback != nil {
-						amfl.doneCallback(nil)
-						amfl.doneCallback = nil
-					}
+					amfl.retireLocked()
 				} else {
 					amfl.minUnloaded.Store(amfl.unloaded.FirstSegment().Start())
 				}
@@ -2200,6 +2500,44 @@ func (amfl *asyncMemoryFileLoad) cancelWasteLoad(fr memmap.FileRange) {
 			panic(fmt.Sprintf("pages %v becoming waste with %d async load waiters", ulseg.Range(), n))
 		}
 	})
+	if amfl.pf.onDemand && amfl.unloaded.IsEmpty() {
+		// There may be nothing left to load. AsyncPagesFileLoad.amflsMu can't
+		// be locked here, so leave the rest to the loader goroutine.
+		amfl.pf.lfStatus.Notify(aplLFPending)
+	}
+}
+
+// retireLocked removes amfl from the files that wait for pages, after all of
+// its pages have been loaded or released.
+//
+// Preconditions: amfl.pf.amflsMu and amfl.pf.mu must be locked. amfl.lfDone is
+// true, amfl.unloaded is empty, and amfl is in amfl.pf.amfls.
+func (amfl *asyncMemoryFileLoad) retireLocked() {
+	amfl.minUnloaded.Store(math.MaxUint64)
+	amfl.pf.amfls.Remove(amfl)
+	amfl.f.asyncPageLoad.Store(nil)
+	amfl.timeline.End()
+	if amfl.doneCallback != nil {
+		amfl.doneCallback(nil)
+		amfl.doneCallback = nil
+	}
+}
+
+// retireReleased retires files whose last pages that were not loaded have been
+// released. It returns true if other files remain.
+func (apfl *AsyncPagesFileLoad) retireReleased() bool {
+	apfl.amflsMu.Lock()
+	defer apfl.amflsMu.Unlock()
+	apfl.mu.Lock()
+	defer apfl.mu.Unlock()
+	for amfl := apfl.amfls.Front(); amfl != nil; {
+		next := amfl.Next()
+		if amfl.lfDone && amfl.unloaded.IsEmpty() {
+			amfl.retireLocked()
+		}
+		amfl = next
+	}
+	return !apfl.amfls.Empty()
 }
 
 type aplUnloadedSetFunctions struct{}

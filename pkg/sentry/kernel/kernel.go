@@ -812,7 +812,7 @@ func savePrivateMFs(ctx context.Context, w io.Writer, mfsToSave map[checkpoint.R
 // +checklocksexclude:k.extMu
 // +checklocksexclude:k.runningTasksMu
 // +checklocksexclude:k.tasks.mu
-func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, graphEngine *bool) error {
+func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume, incremental bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, graphEngine *bool) error {
 	// The bypass is part of the saved task state, so it is armed before the
 	// state is written and covers both resuming after the save and restoring.
 	k.armSeccompRestartSyscallBypasses()
@@ -844,15 +844,19 @@ func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCl
 			state.EnableGraphEngine(*graphEngine)
 			defer state.EnableGraphEngine(prevGraphEngine)
 		}
-		return k.saveToLocked(ctx, stateFile, pagesMetadata, pagesFile, appMFExcludeCommittedZeroPages, resume, fsOpts, vfsOpts, &stateFileCleanup, &pagesCleanup, &fsCleanup)
+		return k.saveToLocked(ctx, stateFile, pagesMetadata, pagesFile, appMFExcludeCommittedZeroPages, resume, incremental, fsOpts, vfsOpts, &stateFileCleanup, &pagesCleanup, &fsCleanup)
 	})
 }
 
 // saveToLocked saves the kernel state while the kernel is paused and quiesced.
 //
 // Preconditions: The kernel must be paused and quiesced.
-func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, stateFileCleanup, pagesCleanup, fsCleanup *cleanup.Cleanup) error {
+func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume, incremental bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, stateFileCleanup, pagesCleanup, fsCleanup *cleanup.Cleanup) error {
 	saveStart := time.Now()
+
+	if incremental && pagesFile == nil {
+		return fmt.Errorf("an incremental checkpoint needs a pages file")
+	}
 
 	// Discard unsavable mappings, such as those for host file descriptors.
 	if err := k.invalidateUnsavableMappings(ctx); err != nil {
@@ -894,7 +898,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		mfSaveWg.Add(1)
 		go func() {
 			defer mfSaveWg.Done()
-			mfSaveErr = k.saveMemoryFiles(ctx, nil, pagesMetadata, pagesFile, mfsToSaveActual, appMFExcludeCommittedZeroPages, resume) // transfers ownership
+			mfSaveErr = k.saveMemoryFiles(ctx, nil, pagesMetadata, pagesFile, mfsToSaveActual, appMFExcludeCommittedZeroPages, resume, incremental) // transfers ownership
 		}()
 		pagesCleanup.Release()
 		// Defer a Wait() so we wait for k.saveMemoryFiles() to complete even if we
@@ -959,7 +963,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 			return mfSaveErr
 		}
 	} else {
-		mfSaveErr = k.saveMemoryFiles(ctx, stateFile, nil, nil, mfsToSaveActual, appMFExcludeCommittedZeroPages, resume)
+		mfSaveErr = k.saveMemoryFiles(ctx, stateFile, nil, nil, mfsToSaveActual, appMFExcludeCommittedZeroPages, resume, incremental)
 		if mfSaveErr != nil {
 			return mfSaveErr
 		}
@@ -987,7 +991,7 @@ func (k *Kernel) BeforeResume(ctx context.Context) {
 // pagesFile must be non-nil, saveMemoryFiles takes ownership of both
 // pagesMetadata and pagesFile (even if it returns a non-nil error), and
 // MemoryFile state will be saved to pagesMetadata and pagesFile.
-func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, appMFExcludeCommittedZeroPages, resume bool) error {
+func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, appMFExcludeCommittedZeroPages, resume, incremental bool) error {
 	memoryStart := time.Now()
 
 	pmw := w
@@ -1001,6 +1005,10 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 	mfOpts := pgalloc.SaveOpts{
 		ExcludeCommittedZeroPages: appMFExcludeCommittedZeroPages,
 		ExitAfterSaving:           !resume,
+	}
+	if incremental {
+		mfOpts.Incremental = true
+		mfOpts.OwnLayer = uint64(k.mf.LayerFiles().Len())
 	}
 	var (
 		asyncPageSaveWg      sync.WaitGroup
@@ -1073,21 +1081,23 @@ func (k *Kernel) armSeccompRestartSyscallBypasses() {
 	}
 }
 
+// forEachMM calls fn once on each MemoryManager that a task uses, until it
+// returns an error.
+//
 // Preconditions: The kernel must be paused.
-func (k *Kernel) invalidateUnsavableMappings(ctx context.Context) error {
-	invalidatedMMs := make(map[*mm.MemoryManager]struct{})
-	invalidatedMappables := make(map[memmap.Mappable]struct{})
-	invalidateMM := func(memMgr *mm.MemoryManager) error {
+func (k *Kernel) forEachMM(fn func(*mm.MemoryManager) error) error {
+	seen := make(map[*mm.MemoryManager]struct{})
+	visit := func(memMgr *mm.MemoryManager) error {
 		if memMgr == nil {
 			return nil
 		}
-		if _, ok := invalidatedMMs[memMgr]; ok {
+		if _, ok := seen[memMgr]; ok {
 			return nil
 		}
-		if err := memMgr.InvalidateUnsavable(ctx, invalidatedMappables); err != nil {
+		if err := fn(memMgr); err != nil {
 			return err
 		}
-		invalidatedMMs[memMgr] = struct{}{}
+		seen[memMgr] = struct{}{}
 		return nil
 	}
 	k.tasks.mu.RLock()
@@ -1097,17 +1107,25 @@ func (k *Kernel) invalidateUnsavableMappings(ctx context.Context) error {
 	}
 	for t := range k.tasks.Root.tids {
 		// We can skip locking Task.mu here since the kernel is paused.
-		if err := invalidateMM(t.image.MemoryManager); err != nil {
+		if err := visit(t.image.MemoryManager); err != nil {
 			return err
 		}
 		// I really wish we just had a sync.Map of all MMs...
 		if r, ok := t.runState.(*runExecveAfterSiblingExitStop); ok && r.image != nil {
-			if err := invalidateMM(r.image.MemoryManager); err != nil {
+			if err := visit(r.image.MemoryManager); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// Preconditions: The kernel must be paused.
+func (k *Kernel) invalidateUnsavableMappings(ctx context.Context) error {
+	invalidatedMappables := make(map[memmap.Mappable]struct{})
+	return k.forEachMM(func(memMgr *mm.MemoryManager) error {
+		return memMgr.InvalidateUnsavable(ctx, invalidatedMappables)
+	})
 }
 
 // LoadFrom restores k from r.

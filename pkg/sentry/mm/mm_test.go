@@ -1231,8 +1231,8 @@ func newTestMemoryFile(t *testing.T) *pgalloc.MemoryFile {
 // being loaded asynchronously does not wait for the rest of the pma to load.
 func TestIODuringAsyncPageLoad(t *testing.T) {
 	const (
-		size  = 2 * asyncLoadMapUnit
-		gated = asyncLoadMapUnit
+		size  = 2 * (32 << 20)
+		gated = (32 << 20)
 	)
 	ctx := contexttest.Context(t)
 

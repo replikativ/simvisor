@@ -136,6 +136,14 @@ type RestoreOpts struct {
 	HaveFDParkingSocket bool
 	Background          bool
 
+	// NumBasePagesFiles is the number of pages files of earlier checkpoints,
+	// which follow the checkpoint pages file in FilePayload in the order of
+	// their numbers.
+	NumBasePagesFiles int
+
+	// OnDemand indicates that memory is only loaded when it is accessed.
+	OnDemand bool
+
 	// If UseCheckpointGofer is true, the checkpoint files in FilePayload are
 	// instead one Unix domain socket connected to a URPC server implementing
 	// stateipc.AsyncFileServer and providing checkpoint files. In this case,

@@ -67,6 +67,7 @@ func ConvertToStateSaveOpts(o *controlapi.SaveOpts) (*state.SaveOpts, error) {
 		Metadata:                       o.Metadata,
 		AppMFExcludeCommittedZeroPages: o.AppMFExcludeCommittedZeroPages,
 		Resume:                         o.Resume,
+		Incremental:                    o.Incremental,
 		CudaCheckpointPath:             o.CudaCheckpointPath,
 		CudaCheckpointSequential:       o.CudaCheckpointSequential,
 		ValidateMetadata:               o.ValidateMetadata,
@@ -83,6 +84,9 @@ func setSaveOpts(o *controlapi.SaveOpts, saveOpts *state.SaveOpts) error {
 	// TODO(b/541219576): Support checkpoint gofer with split checkpoint.
 	if len(o.SplitFSCheckpointPaths) > 0 && o.UseCheckpointGofer {
 		return fmt.Errorf("split filesystem checkpoint is not supported with checkpoint gofer")
+	}
+	if o.Incremental && (o.UseCheckpointGofer || !o.HavePagesFile) {
+		return fmt.Errorf("an incremental checkpoint needs a local pages file")
 	}
 	if o.UseCheckpointGofer {
 		return setSaveOptsForCheckpointGofer(o, saveOpts)

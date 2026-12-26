@@ -50,6 +50,11 @@ type SaveOpts struct {
 	//    SplitFSCheckpointPaths, in bundle order.
 	urpc.FilePayload
 
+	// Incremental indicates that memory that was not loaded since the sandbox
+	// was restored on demand is saved as references to the pages files that it
+	// was restored from.
+	Incremental bool `json:"incremental"`
+
 	// Resume indicates if the sandbox process should continue running
 	// after checkpointing.
 	Resume bool

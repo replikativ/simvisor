@@ -208,6 +208,10 @@ type MemoryFile struct {
 	// failed async page loading.
 	asyncPageLoad atomic.Pointer[asyncMemoryFileLoad]
 
+	// layer is the checkpoint that incremental checkpoints refer to, or nil if
+	// there is none. layer is protected by mu, and immutable.
+	layer *checkpointLayer `state:"nosave"`
+
 	// asyncLoadTempRefs tracks ranges on which AsyncPagesFileLoad currently
 	// holds a temporary reference.
 	//
@@ -1133,6 +1137,12 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
 		panic(fmt.Sprintf("invalid range: %v", fr))
 	}
 
+	// A load that finishes later would undo the decommitment.
+	if amfl := f.asyncPageLoad.Load(); amfl != nil {
+		if err := amfl.awaitLoad(fr); err != nil {
+			log.Warningf("Loading %v before decommitting it failed: %v", fr, err)
+		}
+	}
 	f.decommitOrManuallyZero(fr)
 
 	f.mu.Lock()

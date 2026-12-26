@@ -58,6 +58,11 @@ type Restore struct {
 	// uncompressed for background to work; if the checkpoint is compressed,
 	// background has no effect.
 	background bool
+
+	// If onDemand is true, memory is only loaded from the container image when
+	// it is accessed, so the image is needed for as long as the container
+	// runs.
+	onDemand bool
 }
 
 // Name implements subcommands.Command.Name.
@@ -83,6 +88,7 @@ func (r *Restore) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&r.direct, "direct", false, "deprecated, use --direct-io=on")
 	f.Var(&r.directIO, "direct-io", "use O_DIRECT for reading checkpoint pages file. Values: auto|on|off (default auto). auto enables it for GPU restores if the filesystem supports it.")
 	f.BoolVar(&r.background, "background", true, "allow image loading to continue after restore exits (requires uncompressed checkpoint)")
+	f.BoolVar(&r.onDemand, "on-demand", false, "load memory from the image only when it is accessed; the image is needed for as long as the container runs (requires uncompressed checkpoint)")
 
 	// Unimplemented flags necessary for compatibility with docker.
 
@@ -195,7 +201,7 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
 	}
 
 	log.Debugf("Restore: %v", r.imagePath)
-	err = c.Restore(conf, r.imagePath, r.directIO, r.background, nil /* networkArgs */)
+	err = c.Restore(conf, r.imagePath, r.directIO, r.background || r.onDemand, r.onDemand, nil /* networkArgs */)
 	if err != nil {
 		return util.Errorf("restoring container: %v", err)
 	}
