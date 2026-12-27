@@ -1,11 +1,12 @@
 # Checkpoints as layers
 
-This fork adds one thing to gVisor: checkpoints that contain only what changed
-since an earlier one, and sandboxes that share the memory they have in common.
+This fork adds two things to gVisor: checkpoints that contain only what changed
+since an earlier one, with sandboxes that share the memory they have in common,
+and what Windows programs (in Wine) and SQL Server need.
 It exists for [Ableger](https://github.com/replikativ/ableger), which copies
 running programs, and which also works with unmodified gVisor.
 
-The branch `layers` is a gVisor release with these commits on top:
+The branch `layers` is a gVisor release with these commits on top. For checkpoints:
 
 1.  **Restore on demand, incremental checkpoints.** `runsc restore --on-demand`
     loads memory when it is first accessed. `runsc checkpoint --incremental` then
@@ -17,7 +18,21 @@ The branch `layers` is a gVisor release with these commits on top:
     in the page cache of the host, once for all sandboxes that were restored from
     the same checkpoint.
 
-Without the new flags, sandboxes and checkpoints work as in gVisor.
+For Windows programs and SQL Server:
+
+*   32-bit user code on x86-64, as Wine runs it (no 32-bit system calls).
+*   Details of memory faults in signals, by Eric Daniels
+    ([#17252](https://github.com/gvisor/gvisor/pull/17252)).
+*   Completed asynchronous I/O in the mapped ring, and memory barriers after a
+    fork, both by Dimko Demchenko
+    ([#18070](https://github.com/gvisor/gvisor/pull/18070),
+    [#18071](https://github.com/gvisor/gvisor/pull/18071)).
+*   Integer socket options are cut to short buffers, mapping a FUSE file without
+    support for it returns `ENODEV`, and detached processes of `runsc exec` go on
+    after a restore.
+
+Changes that gVisor takes disappear here with the next release.
+Without the new flags, checkpoints work as in gVisor.
 
 ## Usage
 
@@ -54,5 +69,7 @@ based on, as `base_0.img` (the oldest), `base_1.img` and so on.
 Tags are named after the gVisor release and the version of the changes, like
 `release-20261224.0-layers.1`. Releases have builds and their SHA-256 checksums.
 There are no security updates apart from moving to a new gVisor release.
+`layers/release.sh move` puts the changes on one, and `layers/release.sh build`
+builds, tests and packs the result.
 
 The changes are under the [license of gVisor](LICENSE).
