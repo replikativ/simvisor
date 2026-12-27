@@ -105,7 +105,7 @@ secret can be guessed with a seed: use it for experiments only.
 ## Versions
 
 Tags are named after the gVisor release and the version of the changes, like
-`release-20261226.0-simvisor.1`. Releases have builds and their SHA-256 checksums.
+`release-20261226.0-simvisor.2`. Releases have builds and their SHA-256 checksums.
 There are no security updates apart from moving to a new gVisor release.
 `simvisor/release.sh move` puts the changes on one, and `simvisor/release.sh build`
 builds, tests and packs the result.
