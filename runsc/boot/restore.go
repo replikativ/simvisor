@@ -378,6 +378,21 @@ func (r *restoreMounts) String() string {
 	return fmt.Sprintf("fdmap: %#v, mfmap: %v, fsCheckpointedMfs: %v", r.fdmap, r.mfmap, r.fsCheckpointedMfs)
 }
 
+// inExecSession returns true if tg was exec'd, or descends from such a process
+// that still exists. When a process exits, its children are adopted by the
+// container's init or a subreaper, and so are no longer part of the session.
+func inExecSession(tg *kernel.ThreadGroup) bool {
+	t := tg.Leader()
+	for t.Origin == kernel.OriginExec {
+		parent := t.Parent()
+		if parent == nil {
+			return true
+		}
+		t = parent
+	}
+	return false
+}
+
 func (r *restorer) restore(l *Loader) error {
 	log.Infof("Starting to restore %d containers", len(r.containers))
 
@@ -650,15 +665,21 @@ func (r *restorer) restore(l *Loader) error {
 		}
 	}
 
-	// Kill all processes that have been exec'd since they cannot be properly
-	// restored -- the caller is no longer connected.
+	// Kill all exec sessions since they cannot be properly restored -- the
+	// caller is no longer connected. Processes that left their session, such as
+	// daemons, had no caller before the checkpoint either and go on.
 	log.Debugf("Killing any exec session that existed previously")
+	// Collect them first: when a process is killed, its children are adopted.
+	var execed []*kernel.ThreadGroup
 	for _, tg := range l.k.RootPIDNamespace().ThreadGroups() {
-		if tg.Leader().Origin == kernel.OriginExec {
-			log.Infof("Killing exec'd process, PID: %d", tg.ID())
-			if err := l.k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
-				log.Warningf("Failed to kill exec process after restore: %v", err)
-			}
+		if inExecSession(tg) {
+			execed = append(execed, tg)
+		}
+	}
+	for _, tg := range execed {
+		log.Infof("Killing exec'd process, PID: %d", tg.ID())
+		if err := l.k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
+			log.Warningf("Failed to kill exec process after restore: %v", err)
 		}
 	}
 
