@@ -394,8 +394,8 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
       ctx->ptregs.rax = (unsigned long)-ENOSYS;
       if (siginfo->si_arch != AUDIT_ARCH_X86_64)
         // gVisor doesn't support x32 system calls, so let's change the syscall
-        // number so that it returns ENOSYS.
-        ctx->ptregs.orig_rax += 0x86000000;
+        // number so that it returns ENOSYS. Linux only uses the lower half.
+        ctx->ptregs.orig_rax = (uint32_t)ctx->ptregs.orig_rax + 0x86000000UL;
       break;
     }
     case SIGSEGV:
