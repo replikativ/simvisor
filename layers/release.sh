@@ -28,7 +28,7 @@ move() {
 run_tests() {
   local dir=$1 log=$2 bin t=$OUT/container-test
   say "unit tests"
-  make test TARGETS="//pkg/sentry/pgalloc:pgalloc_test //pkg/sentry/mm:mm_test //pkg/sentry/state/stateio:stateio_test //pkg/sentry/kernel:kernel_test" \
+  make test TARGETS="//pkg/sentry/guestrand:guestrand_test //pkg/sentry/pgalloc:pgalloc_test //pkg/sentry/mm:mm_test //pkg/sentry/state/stateio:stateio_test //pkg/sentry/kernel:kernel_test" \
     OPTIONS="--jobs=$JOBS --test_output=errors" >"$log.unit" 2>&1 || die "Failed, see $log.unit"
   say "container tests of checkpoints, restore and exec"
   make build TARGETS=//runsc/container:container_test OPTIONS="-c opt --jobs=$JOBS" >"$log.container" 2>&1 || die "Failed, see $log.container"
