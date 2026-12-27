@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
+	"gvisor.dev/gvisor/pkg/sentry/guestrand"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
@@ -357,6 +358,7 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		SessionKeyring:   sessionKeyring,
 		Personality:      t.personality.Load(),
 		Origin:           t.Origin,
+		random:           guestrand.NewStream(t.randomReader()),
 		cgroupFD:         args.Cgroup,
 		cloneIntoCgroup:  args.Flags&linux.CLONE_INTO_CGROUP != 0,
 	}

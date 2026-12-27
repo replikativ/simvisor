@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/marshal"
+	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sentry/arch/fpu"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 )
@@ -211,12 +212,12 @@ type contextInterface interface {
 	// NewMmapLayout returns a layout for a new MM, where MinAddr for the
 	// returned layout must be no lower than min, and MaxAddr for the returned
 	// layout must be no higher than max. Repeated calls to NewMmapLayout may
-	// return different layouts.
-	NewMmapLayout(min, max hostarch.Addr, limits *limits.LimitSet) (MmapLayout, error)
+	// return different layouts, depending on rng.
+	NewMmapLayout(min, max hostarch.Addr, limits *limits.LimitSet, rng *rand.RNG) (MmapLayout, error)
 
 	// PIELoadAddress returns a preferred load address for a
 	// position-independent executable within l.
-	PIELoadAddress(l MmapLayout) hostarch.Addr
+	PIELoadAddress(l MmapLayout, rng *rand.RNG) hostarch.Addr
 
 	// Hack around our package dependences being too broken to support the
 	// equivalent of arch_ptrace():

@@ -174,6 +174,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.Bool("iouring", false, "TEST ONLY; Enables io_uring syscalls in the sentry. Support is experimental and very limited.")
 	flagSet.Var(LandlockDisabled.Ptr(), "landlock", "TEST ONLY; controls the Landlock syscalls: disabled (default) or enabled. With enabled, a task restricted by Landlock fails the filesystem operations that are not checked against its Landlock domain yet.")
 	flagSet.Bool("directfs", true, "directly access the container filesystems from the sentry. Sentry runs with higher privileges.")
+	flagSet.String("random-seed", "", "UNSAFE for anything that needs secrets; makes the random numbers that applications get from the kernel a function of this string, so that experiments can be repeated. With restore, they also depend on where those of the checkpoint stand.")
 	flagSet.Bool("TESTONLY-nftables", false, "TEST ONLY; Enables nftables support in the sentry.")
 
 	// Flags that control sandbox runtime behavior: network related.

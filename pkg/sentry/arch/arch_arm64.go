@@ -284,12 +284,12 @@ func (c *Context64) Width() uint {
 }
 
 // mmapRand returns a random adjustment for randomizing an mmap layout.
-func mmapRand(max uint64) hostarch.Addr {
-	return hostarch.Addr(rand.Int63n(int64(max))).RoundDown()
+func mmapRand(rng *rand.RNG, max uint64) hostarch.Addr {
+	return hostarch.Addr(rng.Int63n(int64(max))).RoundDown()
 }
 
 // NewMmapLayout implements Context.NewMmapLayout consistently with Linux.
-func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet) (MmapLayout, error) {
+func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet, rng *rand.RNG) (MmapLayout, error) {
 	min, ok := min.RoundUp()
 	if !ok {
 		return MmapLayout{}, unix.EINVAL
@@ -331,7 +331,7 @@ func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet) (M
 		}
 	}
 
-	rnd := mmapRand(uint64(maxRand))
+	rnd := mmapRand(rng, uint64(maxRand))
 	l := MmapLayout{
 		MinAddr: min,
 		MaxAddr: max,
@@ -354,7 +354,7 @@ func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet) (M
 }
 
 // PIELoadAddress implements Context.PIELoadAddress.
-func (c *Context64) PIELoadAddress(l MmapLayout) hostarch.Addr {
+func (c *Context64) PIELoadAddress(l MmapLayout, rng *rand.RNG) hostarch.Addr {
 	base := preferredPIELoadAddr
 	max, ok := base.AddLength(uint64(maxMmapRand64))
 	if !ok {
@@ -369,7 +369,7 @@ func (c *Context64) PIELoadAddress(l MmapLayout) hostarch.Addr {
 		base = l.TopDownBase / 3 * 2
 	}
 
-	return base + mmapRand(uint64(maxMmapRand64))
+	return base + mmapRand(rng, uint64(maxMmapRand64))
 }
 
 // PtracePeekUser implements Context.PtracePeekUser.

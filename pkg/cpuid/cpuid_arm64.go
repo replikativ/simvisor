@@ -180,6 +180,11 @@ func (fs FeatureSet) AllowedHWCap2() uint64 {
 	return fs.hwCap.hwCap2 & uint64(allowed)
 }
 
+// UnsetRandom unsets the instructions that return random numbers of the CPU.
+func (fs FeatureSet) UnsetRandom() FeatureSet {
+	return fs
+}
+
 // UnsetFSGSBASE unsets features that should not be exposed to the guest workload.
 func (fs FeatureSet) UnsetFSGSBASE() FeatureSet {
 	return fs

@@ -607,6 +607,75 @@ func TestIncrementalCheckpointRestore(t *testing.T) {
 	}
 }
 
+// TestCheckpointRestoreRandomSeed tests that sandboxes with the same seed get the
+// same random numbers, and that a restored one continues where its checkpoint
+// stands unless it has a seed of its own or writes to /dev/urandom.
+func TestCheckpointRestoreRandomSeed(t *testing.T) {
+	for name, conf := range configs(t, false /* noOverlay */) {
+		t.Run(name, func(t *testing.T) {
+			spec := testutil.NewSpecWithArgs("sleep", "1000")
+			bundleDir := setupBundle(t, conf, spec)
+			draw := func(cont *Container, first string) string {
+				t.Helper()
+				out, err := executeCombinedOutput(conf, cont, nil, "/bin/sh", "-c", first+"head -c 16 /dev/urandom | od -An -tx1; cat /proc/sys/kernel/random/uuid; grep -c rdrand /proc/cpuinfo")
+				if len(out) < 40 {
+					t.Fatalf("drawing random numbers: %q, %v", out, err)
+				}
+				return string(out)
+			}
+			seeded := func(seed string) *config.Config {
+				c := *conf
+				c.RandomSeed = seed
+				return &c
+			}
+			start := func(seed string) *Container { return startContainer(t, seeded(seed), spec, bundleDir, nil) }
+
+			a, b, other := start("1"), start("1"), start("2")
+			first := draw(a, "")
+			if !strings.HasSuffix(first, "\n0\n") {
+				t.Errorf("a seeded sandbox sees RDRAND: %q", first)
+			}
+			if got := draw(b, ""); got != first {
+				t.Errorf("same seed: got %q, want %q", got, first)
+			}
+			if got := draw(other, ""); got == first {
+				t.Errorf("sandboxes with different seeds both drew %q", got)
+			}
+
+			dir := makeTempDir(t, "random-seed")
+			if err := a.Checkpoint(conf, dir, sandbox.CheckpointOpts{Resume: true}); err != nil {
+				t.Fatalf("checkpoint failed: %v", err)
+			}
+			restore := func(seed string) *Container {
+				t.Helper()
+				cont := newContainer(t, seeded(seed), spec, bundleDir, nil)
+				if err := cont.Restore(seeded(seed), dir, sandbox.DirectIOOff, false /* background */, false /* onDemand */, nil /* networkArgs */); err != nil {
+					t.Fatalf("restore failed: %v", err)
+				}
+				return cont
+			}
+			next := draw(a, "")
+			if got := draw(restore(""), ""); got != next {
+				t.Errorf("restored: got %q, want %q", got, next)
+			}
+			reseeded := draw(restore("3"), "")
+			if reseeded == next {
+				t.Errorf("a new seed was ignored")
+			}
+			if got := draw(restore("3"), ""); got != reseeded {
+				t.Errorf("same new seed: got %q, want %q", got, reseeded)
+			}
+			mixed := draw(restore(""), "echo x > /dev/urandom; ")
+			if mixed == next {
+				t.Errorf("what was written to /dev/urandom was ignored")
+			}
+			if got := draw(restore(""), "echo x > /dev/urandom; "); got != mixed {
+				t.Errorf("same bytes written: got %q, want %q", got, mixed)
+			}
+		})
+	}
+}
+
 // TestCheckpointRestoreClocks verifies that CLOCK_MONOTONIC does not count the
 // time that the sandbox spends checkpointed, so that a sleep pending at
 // checkpoint time keeps the time it had left, while CLOCK_REALTIME and

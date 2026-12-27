@@ -1,8 +1,9 @@
 # Checkpoints as layers
 
-This fork adds two things to gVisor: checkpoints that contain only what changed
-since an earlier one, with sandboxes that share the memory they have in common,
-and what Windows programs (in Wine) and SQL Server need.
+This fork adds to gVisor checkpoints that contain only what changed since an
+earlier one, sandboxes that share the memory they have in common, random
+numbers that can be repeated, and what Windows programs in Wine and some
+databases need.
 It exists for [Ableger](https://github.com/replikativ/ableger), which copies
 running programs, and which also works with unmodified gVisor.
 
@@ -17,8 +18,10 @@ The branch `layers` is a gVisor release with these commits on top. For checkpoin
 3.  **Shared memory.** Memory that was restored on demand and is only read stays
     in the page cache of the host, once for all sandboxes that were restored from
     the same checkpoint.
+4.  **Repeatable random numbers.** `runsc --random-seed=X run` makes the random
+    numbers that programs get from the kernel a function of `X`.
 
-For Windows programs and SQL Server:
+For Windows programs and databases:
 
 *   32-bit user code on x86-64, as Wine runs it (no 32-bit system calls).
 *   Details of memory faults in signals, by Eric Daniels
@@ -47,6 +50,22 @@ runsc restore --image-path=b --on-demand --bundle=... copy
 
 An incremental checkpoint needs the pages files of all earlier ones that it is
 based on, as `base_0.img` (the oldest), `base_1.img` and so on.
+
+## Random numbers
+
+With `--random-seed`, `getrandom`, `/dev/urandom`, `/dev/random`, `AT_RANDOM`,
+`/proc/sys/kernel/random` and the layout of address spaces are the same in every
+run. Each thread has numbers of its own, which depend on how it was started, so
+threads and processes that run at the same time don't disturb each other. The CPU
+says that it has no `RDRAND` and
+`RDSEED`. A checkpoint contains what the generator stands at, so all sandboxes
+that were restored from it draw the same numbers, until one of them writes to
+`/dev/urandom`, which changes the numbers that follow, or gets another
+`--random-seed` with `restore`.
+
+Clocks and the order in which threads run still differ, and with them programs
+that seed themselves from the time. Keys, tokens and all else that has to be
+secret can be guessed with a seed: use it for experiments only.
 
 ## Limits
 

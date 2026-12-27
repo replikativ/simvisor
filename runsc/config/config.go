@@ -452,6 +452,12 @@ type Config struct {
 	// still in development.
 	RDMAProxy bool `flag:"rdmaproxy"`
 
+	// RandomSeed makes the random numbers that applications get from the
+	// kernel a function of this string, for repeatable experiments. They are
+	// not secret then. If empty, they come from the host, or continue where
+	// they stand in the checkpoint of a sandbox with a seed that is restored.
+	RandomSeed string `flag:"random-seed"`
+
 	// TestOnlyAllowRunAsCurrentUserWithoutChroot should only be used in
 	// tests. It allows runsc to start the sandbox process as the current
 	// user, and without chrooting the sandbox process. This can be

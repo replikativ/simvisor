@@ -21,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/devutil"
+	"gvisor.dev/gvisor/pkg/sentry/guestrand"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/ipc"
@@ -140,6 +141,11 @@ func (t *Task) contextValue(key any, isTaskGoroutine bool) any {
 		return t.k.GenerateInotifyCookie()
 	case unimpl.CtxEvents:
 		return t.k
+	case guestrand.CtxReader:
+		if !isTaskGoroutine {
+			return t.k.randomPool.RootReader()
+		}
+		return t.randomReader()
 	case cpuid.CtxFeatureSet:
 		return t.k.featureSet
 	default:
