@@ -17,10 +17,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 
+#include <atomic>
 #include <csignal>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -266,18 +269,25 @@ constexpr char kFsLoop[] = {
     '\xcb',                                          // lret
 };
 
-// Data and %fs segments have to survive preemption and other threads.
-TEST(Call32Bit, Segments) {
-  if (IsRunningOnGvisor() && GvisorPlatform() != Platform::kSystrap &&
-      GvisorPlatform() != Platform::kKVM) {
-    GTEST_SKIP();
+// Returns pages for RunFsLoops. They are shared, such that MADV_DONTNEED keeps
+// their contents.
+PosixErrorOr<std::vector<Mapping>> FsLoopPages() {
+  std::vector<Mapping> pages;
+  for (int i = 0; i < 16; i++) {
+    ASSIGN_OR_RETURN_ERRNO(
+        Mapping m, Mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE | PROT_EXEC,
+                        MAP_SHARED | MAP_ANONYMOUS | MAP_32BIT, -1, 0));
+    pages.push_back(std::move(m));
   }
+  return pages;
+}
+
+// Runs kFsLoop in one thread for each page of mappings.
+void RunFsLoops(const std::vector<Mapping>& mappings) {
   std::vector<std::unique_ptr<ScopedThread>> threads;
-  for (uint32_t id = 1; id <= 16; id++) {
-    threads.push_back(std::make_unique<ScopedThread>([id] {
-      const Mapping m = ASSERT_NO_ERRNO_AND_VALUE(
-          Mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE | PROT_EXEC,
-               MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0));
+  for (uint32_t id = 1; id <= mappings.size(); id++) {
+    threads.push_back(std::make_unique<ScopedThread>([id, &mappings] {
+      const Mapping& m = mappings[id - 1];
       memcpy(m.ptr(), kFsLoop, sizeof(kFsLoop));
       uint32_t* data = reinterpret_cast<uint32_t*>(m.addr() + 1024);
       *data = id;
@@ -309,6 +319,60 @@ TEST(Call32Bit, Segments) {
       }
     }));
   }
+}
+
+// Data and %fs segments have to survive preemption and other threads.
+TEST(Call32Bit, Segments) {
+  if (IsRunningOnGvisor() && GvisorPlatform() != Platform::kSystrap &&
+      GvisorPlatform() != Platform::kKVM) {
+    GTEST_SKIP();
+  }
+  const std::vector<Mapping> pages = ASSERT_NO_ERRNO_AND_VALUE(FsLoopPages());
+  std::atomic<bool> done = false;
+  // 64-bit code doesn't need data segments.
+  ScopedThread null_segments([&done] {
+    while (!done) {
+      asm volatile(
+          "movl %0, %%ds\n"
+          "movl %0, %%es\n"
+          :
+          : "r"(0));
+      sched_yield();
+    }
+  });
+  RunFsLoops(pages);
+  done = true;
+}
+
+// The code segment has to survive a switch from a thread that is in a system
+// call, in particular with the instructions that systrap replaces with a jump.
+TEST(Call32Bit, SwitchFromSystemCalls) {
+  if (IsRunningOnGvisor() && GvisorPlatform() != Platform::kSystrap &&
+      GvisorPlatform() != Platform::kKVM) {
+    GTEST_SKIP();
+  }
+  const std::vector<Mapping> pages = ASSERT_NO_ERRNO_AND_VALUE(FsLoopPages());
+  std::atomic<bool> done = false;
+  std::vector<std::unique_ptr<ScopedThread>> callers;
+  for (const Mapping& m : pages) {
+    callers.push_back(std::make_unique<ScopedThread>([&done, &m] {
+      while (!done) {
+        // Let 32-bit code fault, such that it waits for a thread to run on.
+        int64_t ret;
+        register uint64_t size asm("rsi") = kPageSize;
+        register uint64_t advice asm("rdx") = MADV_DONTNEED;
+        asm volatile(
+            "movl %[sysno], %%eax\n"
+            "syscall\n"
+            : "=&a"(ret)
+            : [sysno] "i"(SYS_madvise), "D"(m.addr()), "r"(size), "r"(advice)
+            : "rcx", "r11", "memory");
+        ASSERT_EQ(ret, 0);
+      }
+    }));
+  }
+  RunFsLoops(pages);
+  done = true;
 }
 
 TEST(Call32Bit, Disallowed) {

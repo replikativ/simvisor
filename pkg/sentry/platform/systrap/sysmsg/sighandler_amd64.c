@@ -487,7 +487,8 @@ void __syshandler() {
   // only resume the current process, all other actions are
   // prohibited after this point.
 
-  if (is_syscall_patching_disabled(ctx)) {
+  // The jump at the end of syshandler can't enter 32-bit code.
+  if (is_syscall_patching_disabled(ctx) || ctx->ptregs.cs == USER32_CS) {
     transition_syshandler_to_sighandler(sysmsg);
   }
 
