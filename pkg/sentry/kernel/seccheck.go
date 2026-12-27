@@ -87,7 +87,7 @@ func LoadSeccheckDataLocked(t *Task, mask seccheck.FieldMask, info *pb.ContextDa
 		}
 	}
 	if mask.Contains(seccheck.FieldCtxtIsExecSession) {
-		info.IsExecSession = (t.Origin == OriginExec)
+		info.IsExecSession = t.Origin == OriginExec || t.Origin == OriginExecDescendant
 	}
 	if mask.Contains(seccheck.FieldCtxtCredentials) {
 		creds := t.Credentials()

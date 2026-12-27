@@ -47,6 +47,10 @@ const (
 
 	// OriginExec indicates that task was created due to an exec request inside a container.
 	OriginExec
+
+	// OriginExecDescendant indicates that the task belongs to a process that was
+	// cloned by a process with OriginExec or OriginExecDescendant.
+	OriginExecDescendant
 )
 
 // Task represents a thread of execution in the untrusted app.  It

@@ -331,6 +331,10 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	}
 
 	numaPolicy, numaNodeMask := t.NumaPolicy()
+	origin := t.Origin
+	if origin == OriginExec && args.Flags&linux.CLONE_THREAD == 0 {
+		origin = OriginExecDescendant
+	}
 	cfg := &TaskConfig{
 		Kernel:           t.k,
 		ThreadGroup:      tg,
@@ -357,7 +361,7 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		UserCounters:     uc,
 		SessionKeyring:   sessionKeyring,
 		Personality:      t.personality.Load(),
-		Origin:           t.Origin,
+		Origin:           origin,
 		random:           guestrand.NewStream(t.randomReader()),
 		cgroupFD:         args.Cgroup,
 		cloneIntoCgroup:  args.Flags&linux.CLONE_INTO_CGROUP != 0,
