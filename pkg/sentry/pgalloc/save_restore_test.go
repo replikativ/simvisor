@@ -879,7 +879,7 @@ func TestOnDemandLoadCompletes(t *testing.T) {
 			}
 			loader.MemoryFilesDone()
 			if loadFirst {
-				page := memmap.FileRange{fr.Start, fr.Start + hostarch.PageSize}
+				page := memmap.FileRange{fr.Start, fr.Start + uint64(hostarch.PageSize)}
 				if _, err := dst.MapInternal(page, hostarch.Read); err != nil {
 					t.Fatal(err)
 				}
@@ -1044,7 +1044,7 @@ func TestPageSet(t *testing.T) {
 		if a > b {
 			a, b = b, a
 		}
-		fr := memmap.FileRange{uint64(a) * hostarch.PageSize, uint64(b) * hostarch.PageSize}
+		fr := memmap.FileRange{uint64(a) * uint64(hostarch.PageSize), uint64(b) * uint64(hostarch.PageSize)}
 		add := rng.Intn(2) == 0
 		if add {
 			s.add(fr)
@@ -1055,18 +1055,18 @@ func TestPageSet(t *testing.T) {
 			want[i] = add
 		}
 		next := uint64(0)
-		s.split(memmap.FileRange{0, numPages * hostarch.PageSize}, func(part memmap.FileRange, in bool) {
+		s.split(memmap.FileRange{0, numPages * uint64(hostarch.PageSize)}, func(part memmap.FileRange, in bool) {
 			if part.Start != next || part.Length() == 0 {
 				t.Fatalf("got part %v, want one that starts at %#x", part, next)
 			}
 			next = part.End
-			for i := part.Start / hostarch.PageSize; i < part.End/hostarch.PageSize; i++ {
+			for i := part.Start / uint64(hostarch.PageSize); i < part.End/uint64(hostarch.PageSize); i++ {
 				if want[i] != in {
 					t.Fatalf("page %d: got %t, want %t", i, in, want[i])
 				}
 			}
 		})
-		if next != numPages*hostarch.PageSize {
+		if next != numPages*uint64(hostarch.PageSize) {
 			t.Fatalf("parts end at %#x", next)
 		}
 	}
