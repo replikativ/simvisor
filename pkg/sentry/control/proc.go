@@ -202,7 +202,8 @@ func (proc *Proc) execAsync(args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadI
 	opts := fdimport.ImportOptions{
 		Console: args.StdioIsPty,
 		// Exec sessions are not restorable because the caller will not be present after the restore.
-		// Exec'd processes are killed after the restore.
+		// Exec'd processes are killed after the restore. Processes that outlived the
+		// one that was exec'd go on, and get EBADF if they use these files.
 		Restorable:  false,
 		UID:         args.KUID,
 		GID:         args.KGID,

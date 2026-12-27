@@ -378,19 +378,37 @@ func (r *restoreMounts) String() string {
 	return fmt.Sprintf("fdmap: %#v, mfmap: %v, fsCheckpointedMfs: %v", r.fdmap, r.mfmap, r.fsCheckpointedMfs)
 }
 
-// inExecSession returns true if tg was exec'd, or descends from such a process
-// that still exists. When a process exits, its children are adopted by the
-// container's init or a subreaper, and so are no longer part of the session.
-func inExecSession(tg *kernel.ThreadGroup) bool {
-	t := tg.Leader()
-	for t.Origin == kernel.OriginExec {
-		parent := t.Parent()
-		if parent == nil {
-			return true
+// execSessions returns the processes in tgs that were exec'd, or descend from
+// such a process that still exists. When a process exits, its children are
+// adopted by an init process or a subreaper, or have no parent if there is none.
+// In both cases they are no longer part of the session.
+func execSessions(tgs []*kernel.ThreadGroup) []*kernel.ThreadGroup {
+	// known has the answer for processes that were visited already, so that each
+	// is visited once.
+	known := make(map[*kernel.ThreadGroup]bool)
+	var execed []*kernel.ThreadGroup
+	for _, tg := range tgs {
+		var path []*kernel.ThreadGroup
+		in := false
+		for t := tg.Leader(); t != nil; t = t.Parent() {
+			if v, ok := known[t.ThreadGroup()]; ok {
+				in = v
+				break
+			}
+			path = append(path, t.ThreadGroup())
+			if t.Origin != kernel.OriginExecDescendant {
+				in = t.Origin == kernel.OriginExec
+				break
+			}
 		}
-		t = parent
+		for _, p := range path {
+			known[p] = in
+		}
+		if in {
+			execed = append(execed, tg)
+		}
 	}
-	return false
+	return execed
 }
 
 func (r *restorer) restore(l *Loader) error {
@@ -674,13 +692,7 @@ func (r *restorer) restore(l *Loader) error {
 	// daemons, had no caller before the checkpoint either and go on.
 	log.Debugf("Killing any exec session that existed previously")
 	// Collect them first: when a process is killed, its children are adopted.
-	var execed []*kernel.ThreadGroup
-	for _, tg := range l.k.RootPIDNamespace().ThreadGroups() {
-		if inExecSession(tg) {
-			execed = append(execed, tg)
-		}
-	}
-	for _, tg := range execed {
+	for _, tg := range execSessions(l.k.RootPIDNamespace().ThreadGroups()) {
 		log.Infof("Killing exec'd process, PID: %d", tg.ID())
 		if err := l.k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
 			log.Warningf("Failed to kill exec process after restore: %v", err)

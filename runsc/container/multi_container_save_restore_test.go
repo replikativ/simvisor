@@ -19,6 +19,7 @@ package container
 
 import (
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"os"
 	"path"
@@ -31,6 +32,7 @@ import (
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 	"gvisor.dev/gvisor/pkg/cleanup"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	fspb "gvisor.dev/gvisor/pkg/sentry/fscheckpoint/fscheckpoint_proto_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
@@ -2337,6 +2339,66 @@ func TestCheckpointRestoreNoRootContainerOrphans(t *testing.T) {
 			t.Errorf("init process PID %d still runs after SIGKILL to its container: %s", initPID, procListToString(pl))
 		}
 	}
+}
+
+// TestCheckpointRestoreNoRootContainerDetached checks that a process that
+// outlived the exec'd process that started it goes on after a restore, although
+// no init process has adopted it, and that its inherited output is closed.
+func TestCheckpointRestoreNoRootContainerDetached(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	setupTestRootDir(t, conf)
+	dir := checkpointDir(t)
+
+	sbID := testutil.RandomContainerID()
+	sb := startNoRootContainerSandbox(t, conf, sbID)
+	sub := startNoRootContainerSub(t, conf, sbID, nil /* pidnsPath */)
+	initPID := onlyPID(t, sub)
+
+	// The worker waits for the signal of the test, and then writes to the
+	// stdout that it inherited, which should fail after the restore.
+	worker := "trap 'if echo x; then exit 1; else exec /bin/sleep 10003; fi' USR1; echo ready; while :; do /bin/sleep 0.1; done"
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("error creating pipe: %v", err)
+	}
+	defer r.Close()
+	defer w.Close()
+	args := &controlapi.ExecArgs{
+		Filename:    "/bin/sh",
+		Argv:        []string{"/bin/sh", "-c", fmt.Sprintf("/bin/sh -c %q &", worker)},
+		FilePayload: controlapi.NewFilePayload(map[int]*os.File{1: w}, nil),
+	}
+	if ws, err := sub.executeSync(conf, args); err != nil || ws != 0 {
+		t.Fatalf("error starting worker: status %v, err: %v", ws, err)
+	}
+	if _, err := io.ReadFull(r, make([]byte, len("ready\n"))); err != nil {
+		t.Fatalf("error waiting for worker: %v", err)
+	}
+	checkpointNoRootContainer(t, conf, sb, dir, sandbox.CheckpointOpts{})
+
+	newSbID := testutil.RandomContainerID()
+	_, subs := restoreNoRootContainer(t, conf, dir, newSbID, []*specs.Spec{noRootContainerSubSpec(newSbID, sleepCmd...)})
+	restored := subs[0]
+	pl, err := restored.Processes()
+	if err != nil {
+		t.Fatalf("error getting processes: %v", err)
+	}
+	for _, p := range pl {
+		if p.Cmd == "sh" {
+			if ws, err := execute(conf, restored, "/bin/kill", "-USR1", fmt.Sprint(p.PID)); err != nil || ws != 0 {
+				t.Fatalf("error signaling worker: status %v, err: %v", ws, err)
+			}
+			want := newProcessBuilder().Cmd("sleep").PID(int32(p.PID)).Process()
+			if err := waitForProcess(restored, want); err != nil {
+				t.Fatalf("worker did not go on with a closed stdout: %v", err)
+			}
+			if err := waitForProcess(restored, newProcessBuilder().Cmd("sleep").PID(int32(initPID)).Process()); err != nil {
+				t.Errorf("init process is gone: %v", err)
+			}
+			return
+		}
+	}
+	t.Fatalf("worker did not survive the restore: %s", procListToString(pl))
 }
 
 // TestCheckpointRestoreNoRootContainerPIDNamespace checks that containers in a

@@ -1659,11 +1659,21 @@ func TestCheckpointRestoreExecKilled(t *testing.T) {
 		{"child of exec'd process", childPID, "Z"},
 		{"detached process", detachedPID, "S"},
 	} {
-		cmd := fmt.Sprintf("grep -q '^State:.%s' /proc/%d/status", tc.want, tc.pid)
-		if ws, err := execute(conf, cont2, "/bin/sh", "-c", cmd); err != nil || ws != 0 {
-			t.Errorf("%s is not in state %s: status %v, err: %v", tc.name, tc.want, ws, err)
+		if err := waitForState(conf, cont2, tc.pid, tc.want); err != nil {
+			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
+}
+
+// waitForState waits until /proc/[pid]/status shows the given state.
+func waitForState(conf *config.Config, cont *Container, pid int32, state string) error {
+	cmd := fmt.Sprintf("grep -q '^State:.%s' /proc/%d/status", state, pid)
+	return testutil.Poll(func() error {
+		if ws, err := execute(conf, cont, "/bin/sh", "-c", cmd); err != nil || ws != 0 {
+			return fmt.Errorf("process %d is not in state %s: status %v, err: %v", pid, state, ws, err)
+		}
+		return nil
+	}, pollTimeout)
 }
 
 // waitForChild waits until the process ppid has a child that runs sleep, and
