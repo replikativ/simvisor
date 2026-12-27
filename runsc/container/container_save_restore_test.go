@@ -1462,8 +1462,9 @@ func TestCheckpointHostinetRestoreNetworkMismatch(t *testing.T) {
 	}
 }
 
-// TestCheckpointRestoreExecKilled checks that exec'd processes are killed
-// after the container is restored.
+// TestCheckpointRestoreExecKilled checks that exec'd processes and their
+// children are killed after the container is restored, but not processes that
+// outlived the exec'd process that started them.
 func TestCheckpointRestoreExecKilled(t *testing.T) {
 	spec, conf := sleepSpecConf(t)
 	_, bundleDir, cu, err := testutil.SetupContainer(spec, conf)
@@ -1515,19 +1516,32 @@ func TestCheckpointRestoreExecKilled(t *testing.T) {
 		t.Fatalf("error executing in container: %v", err)
 	}
 
+	// Test an exec'd process with a child.
+	shellPID, err := cont.Execute(conf, &controlapi.ExecArgs{
+		Filename: "/bin/sh",
+		Argv:     []string{"/bin/sh", "-c", "sleep 10001 & wait"},
+	})
+	if err != nil {
+		t.Fatalf("error executing in container: %v", err)
+	}
+	childPID := waitForChild(t, cont, shellPID)
+
+	// Test a process whose exec'd parent has exited. The init process adopts it.
+	if ws, err := execute(conf, cont, "/bin/sh", "-c", "sleep 10002 &"); err != nil || ws != 0 {
+		t.Fatalf("error starting detached process: status %v, err: %v", ws, err)
+	}
+	detachedPID := waitForChild(t, cont, 1)
+
 	// Since both share the same process name, ensure that the exec'd process
 	// has a different PID than the init process.
 	if pid1 == 1 || pid2 == 1 {
 		t.Fatalf("exec'd PID cannot be 1")
 	}
 	// Wait until the init process and exec'd processes are present.
-	expectedPL := []*controlapi.Process{
-		newProcessBuilder().Cmd("sleep").PID(1).Process(),
-		newProcessBuilder().Cmd("sleep").PID(int32(pid1)).Process(),
-		newProcessBuilder().Cmd("sleep").PID(int32(pid2)).Process(),
-	}
-	if err := waitForProcessList(cont, expectedPL); err != nil {
-		t.Fatalf("Failed to kill exec'ed process, err: %v", err)
+	for _, pid := range []int32{1, pid1, pid2} {
+		if err := waitForProcess(cont, newProcessBuilder().Cmd("sleep").PID(pid).Process()); err != nil {
+			t.Fatalf("process %d didn't start: %v", pid, err)
+		}
 	}
 
 	// Set the image path, which is where the checkpoint image will be saved.
@@ -1558,14 +1572,50 @@ func TestCheckpointRestoreExecKilled(t *testing.T) {
 		t.Fatalf("error restoring container: %v", err)
 	}
 
-	// Check that only the init process is present and the exec'ed
-	// processes were killed.
-	expectedPL = []*controlapi.Process{
+	// Check that the exec'ed processes were killed. The init process adopts the
+	// child of the shell, but doesn't reap it.
+	expectedPL := []*controlapi.Process{
 		newProcessBuilder().Cmd("sleep").PID(1).Process(),
+		newProcessBuilder().Cmd("sleep").PID(childPID).PPID(1).Process(),
+		newProcessBuilder().Cmd("sleep").PID(detachedPID).PPID(1).Process(),
 	}
 	if err := waitForProcessList(cont2, expectedPL); err != nil {
 		t.Fatalf("Failed to kill exec'ed process, err: %v", err)
 	}
+	for _, tc := range []struct {
+		name string
+		pid  int32
+		want string
+	}{
+		{"child of exec'd process", childPID, "Z"},
+		{"detached process", detachedPID, "S"},
+	} {
+		cmd := fmt.Sprintf("grep -q '^State:.%s' /proc/%d/status", tc.want, tc.pid)
+		if ws, err := execute(conf, cont2, "/bin/sh", "-c", cmd); err != nil || ws != 0 {
+			t.Errorf("%s is not in state %s: status %v, err: %v", tc.name, tc.want, ws, err)
+		}
+	}
+}
+
+// waitForChild waits until the process ppid has a child that runs sleep, and
+// returns the PID of the child.
+func waitForChild(t *testing.T, cont *Container, ppid int32) int32 {
+	t.Helper()
+	want := newProcessBuilder().Cmd("sleep").PPID(ppid).Process()
+	if err := waitForProcess(cont, want); err != nil {
+		t.Fatalf("process %d has no child: %v", ppid, err)
+	}
+	procs, err := cont.Processes()
+	if err != nil {
+		t.Fatalf("error getting processes: %v", err)
+	}
+	for _, p := range procs {
+		if procEqual(p, want) {
+			return int32(p.PID)
+		}
+	}
+	t.Fatalf("child of process %d is gone", ppid)
+	return 0
 }
 
 // TestCheckpointRestoreHostSocket tests that a host Unix socket passed to the
