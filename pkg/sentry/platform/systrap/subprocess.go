@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -1116,6 +1117,46 @@ func (s *subprocess) syscall(sysno uintptr, args ...arch.SyscallArgument) (uintp
 	return ret, err
 }
 
+var mappingLimitLogger = log.BasicRateLimitedLogger(time.Minute)
+
+// syscallForMapping is equivalent to syscall, for system calls that change
+// application mappings.
+//
+// The host limits the number of mappings of a process (vm.max_map_count), and
+// fails with ENOMEM when a call would exceed it, which also applies to a munmap
+// that splits a mapping. Mappings are only a cache of what the MemoryManager
+// knows, so remove them and try again. The application faults them in again.
+func (s *subprocess) syscallForMapping(sysno uintptr, args ...arch.SyscallArgument) (uintptr, error) {
+	ret, err := s.syscall(sysno, args...)
+	if err != unix.ENOMEM {
+		return ret, err
+	}
+	mappingLimitLogger.Warningf("Host refused to change mappings of a stub process, removing them. A higher vm.max_map_count may help.")
+	// Keep the usertrap table, since other threads may be running in it, and
+	// can't fault there. Splitting a mapping at its ends may fail as above until
+	// other mappings have been removed.
+	keep := usertrap.TableRange()
+	ranges := [...]hostarch.AddrRange{
+		{Start: hostarch.Addr(stubEnd), End: hostarch.Addr(maximumUserAddress)},
+		{Start: keep.End, End: hostarch.Addr(stubStart)},
+		{Start: 0, End: keep.Start},
+		{Start: keep.End, End: hostarch.Addr(stubStart)},
+	}
+	for _, ar := range ranges {
+		if ar.Length() == 0 {
+			continue
+		}
+		_, err := s.syscall(
+			unix.SYS_MUNMAP,
+			arch.SyscallArgument{Value: uintptr(ar.Start)},
+			arch.SyscallArgument{Value: uintptr(ar.Length())})
+		if err != nil && err != unix.ENOMEM {
+			return 0, err
+		}
+	}
+	return s.syscall(sysno, args...)
+}
+
 // MapFile implements platform.AddressSpace.MapFile.
 func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
 	fd, err := f.DataFD(fr)
@@ -1126,7 +1167,7 @@ func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRa
 	if precommit {
 		flags |= unix.MAP_POPULATE
 	}
-	_, err = s.syscall(
+	_, err = s.syscallForMapping(
 		unix.SYS_MMAP,
 		arch.SyscallArgument{Value: uintptr(addr)},
 		arch.SyscallArgument{Value: uintptr(fr.Length())},
@@ -1139,7 +1180,7 @@ func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRa
 
 // Unmap implements platform.AddressSpace.Unmap.
 func (s *subprocess) Unmap(addr hostarch.Addr, length uint64) {
-	_, err := s.syscall(
+	_, err := s.syscallForMapping(
 		unix.SYS_MUNMAP,
 		arch.SyscallArgument{Value: uintptr(addr)},
 		arch.SyscallArgument{Value: uintptr(length)})
