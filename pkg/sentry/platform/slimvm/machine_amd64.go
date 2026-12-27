@@ -315,7 +315,7 @@ func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 		// There are no 32-bit system calls. As on systrap, change the number so
 		// that it isn't taken for one of the 64-bit system calls.
 		regs := switchOpts.Registers
-		regs.Orig_rax = regs.Rax + 0x86000000
+		regs.Orig_rax = uint64(uint32(regs.Rax)) + 0x86000000
 		regs.Rax = ^uint64(syscall.ENOSYS) + 1
 		return hostarch.NoAccess, nil
 
