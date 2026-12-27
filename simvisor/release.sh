@@ -1,24 +1,24 @@
 #!/bin/bash
 # Build this fork from a gVisor release and our commits on top of it. Nothing is pushed or published.
 #
-#   layers/release.sh move release-20270115.0    put our commits on another gVisor release, on a new branch
-#   layers/release.sh build 1                    tag version 1, build, test, and pack it into $OUT
+#   simvisor/release.sh move release-20270115.0    put our commits on another gVisor release, on a new branch
+#   simvisor/release.sh build 1                    tag version 1, build, test, and pack it into $OUT
 #
 # Needs Docker. JOBS and MEMORY limit what it uses. ABLEGER, a checkout of github.com/replikativ/ableger
 # with JDK, a Java home, adds its tests. SKIP_TESTS=1 only builds.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 UPSTREAM=https://github.com/google/gvisor.git
-OUT=${OUT:-$HOME/.cache/gvisor-layers} JOBS=${JOBS:-6} MEMORY=${MEMORY:-6g}
+OUT=${OUT:-$HOME/.cache/simvisor} JOBS=${JOBS:-6} MEMORY=${MEMORY:-6g}
 say() { echo "== $*"; }
 die() { echo "$*" >&2; exit 1; }
 clean() { [ -z "$(git status --porcelain)" ] || die "Commit your changes first"; }
-base() { git describe --tags --abbrev=0 --match 'release-*' --exclude '*-layers*' HEAD; }
+base() { git describe --tags --abbrev=0 --match 'release-*' --exclude '*-layers*' --exclude '*-simvisor*' HEAD; }
 
 move() {
   local new=$1 old; clean; old=$(base)
   git fetch -q --no-tags "$UPSTREAM" "refs/tags/$new:refs/tags/$new"
-  git switch -q -c "layers-$new"
+  git switch -q -c "simvisor-$new"
   say "moving $(git rev-list --count "$old..HEAD") commits from $old to $new"
   # A commit that the release has already is left out by itself.
   git rebase --onto "$new" "$old" || die "Resolve the conflicts, then: git rebase --continue"
@@ -35,7 +35,7 @@ run_tests() {
   bin=$(readlink -f bazel-bin)/runsc/container/container_test_
   t=$(mktemp -d "$OUT/container-test-XXXX"); cp -rL "$bin/container_test" "$bin/container_test.runfiles" "$t/"
   # shellcheck disable=SC2016
-  docker run --rm --name "gvisor-layers-test-$$" --privileged --cgroupns=private --memory "$MEMORY" --cpus "$JOBS" -v "$t:/t:ro" -v /tmp \
+  docker run --rm --name "simvisor-test-$$" --privileged --cgroupns=private --memory "$MEMORY" --cpus "$JOBS" -v "$t:/t:ro" -v /tmp \
     -e TEST_SRCDIR=/t/container_test.runfiles -e RUNFILES_DIR=/t/container_test.runfiles -e TEST_TMPDIR=/tmp -e TEST_WORKSPACE=_main \
     -e TEST_UNDECLARED_OUTPUTS_DIR=/tmp -w /t/container_test.runfiles/_main --entrypoint /bin/sh gvisor.dev/images/default:latest -c '
       mkdir /sys/fs/cgroup/t; for p in $(cat /sys/fs/cgroup/cgroup.procs); do echo $p > /sys/fs/cgroup/t/cgroup.procs; done 2>/dev/null
@@ -52,14 +52,14 @@ run_tests() {
 build() {
   local tag name dir log; clean
   [ "$(uname -m)" = x86_64 ] || die "Only tested on x86-64"
-  tag=$(base)-layers.$1 name=gvisor-$(base)-layers.$1-linux-x86_64 dir=$OUT/$name log=$OUT/$name.log
+  tag=$(base)-simvisor.$1 name=$(base)-simvisor.$1-linux-x86_64 dir=$OUT/$name log=$OUT/$name.log
   [ ! -e "$dir" ] || die "$dir exists"
   # The build writes the tag into the version, which also decides what checkpoints it can restore.
   [ "$(git rev-parse -q --verify "$tag^{commit}" || true)" = "$(git rev-parse HEAD)" ] || git tag -a "$tag" -m "$tag"
   mkdir -p "$dir"; say "building $tag"
   make copy TARGETS=//:release DESTINATION="$dir" OPTIONS="-c opt --jobs=$JOBS" >"$log.build" 2>&1 || die "Failed, see $log.build"
   "$dir/runsc" --version | grep -q " $tag\$" || die "The version is wrong: $("$dir/runsc" --version | head -1)"
-  cp LICENSE AUTHORS LAYERS.md "$dir/"
+  cp LICENSE AUTHORS SIMVISOR.md "$dir/"
   [ -n "${SKIP_TESTS:-}" ] || run_tests "$dir" "$log"
   # Same files, same archive: names in order, no users, the time of the commit.
   chmod -R u+w,go-w "$dir"
@@ -71,8 +71,8 @@ build() {
     echo "ARG GVISOR_SHA512_${a#*:}=$(curl -fsS "https://storage.googleapis.com/gvisor/releases/release/${tag:8:10}/${a%:*}/gvisor.tar.bz2.sha512" | cut -d' ' -f1)"
   done
   say "to publish, after your review:"
-  echo "git push git@github.com:replikativ/gvisor.git HEAD:layers $tag"
-  echo "gh release create $tag -R replikativ/gvisor --prerelease $OUT/$name.tar.gz $OUT/$name.tar.gz.sha256"
+  echo "git push git@github.com:replikativ/simvisor.git HEAD:simvisor $tag"
+  echo "gh release create $tag -R replikativ/simvisor --prerelease $OUT/$name.tar.gz $OUT/$name.tar.gz.sha256"
 }
 
 case ${1:-} in move|build) [ $# = 2 ] || die "usage: $0 move <gVisor release> | build <version>"; "$@" ;; *) die "usage: $0 move <gVisor release> | build <version>" ;; esac

@@ -26,7 +26,7 @@ copy saves and loads all memory.
 
 ## What it changes
 
-The branch `layers` is a gVisor release with these commits on top. For checkpoints:
+The branch `simvisor` is a gVisor release with these commits on top. For checkpoints:
 
 1.  **Restore on demand, incremental checkpoints.** `runsc restore --on-demand`
     loads memory when it is first accessed. `runsc checkpoint --incremental` then
@@ -105,9 +105,9 @@ secret can be guessed with a seed: use it for experiments only.
 ## Versions
 
 Tags are named after the gVisor release and the version of the changes, like
-`release-20261224.0-layers.1`. Releases have builds and their SHA-256 checksums.
+`release-20261226.0-simvisor.1`. Releases have builds and their SHA-256 checksums.
 There are no security updates apart from moving to a new gVisor release.
-`layers/release.sh move` puts the changes on one, and `layers/release.sh build`
+`simvisor/release.sh move` puts the changes on one, and `simvisor/release.sh build`
 builds, tests and packs the result.
 
 The changes are under the [license of gVisor](LICENSE).

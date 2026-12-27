@@ -2,9 +2,9 @@
 > **This is simVisor, an experimental fork of [gVisor](https://github.com/google/gvisor),
 > maintained by [replikativ](https://github.com/replikativ). It is not an
 > official gVisor release, and is not affiliated with or endorsed by Google.**
-> See [LAYERS.md](LAYERS.md) for what it changes. Unless you need that, use
+> See [SIMVISOR.md](SIMVISOR.md) for what it changes. Unless you need that, use
 > gVisor itself. Please report problems with this fork
-> [here](https://github.com/replikativ/gvisor/issues), not to the gVisor project.
+> [here](https://github.com/replikativ/simvisor/issues), not to the gVisor project.
 
 ![gVisor](g3doc/logo.png)
 
