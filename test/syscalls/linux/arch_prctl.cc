@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <asm/prctl.h>
+#include <sched.h>
 #include <setjmp.h>  // IWYU pragma: keep
 #include <signal.h>
 #include <sys/mman.h>
@@ -201,6 +202,34 @@ TEST(ArchPrctlTest, GetSetGS) {
   // Trying to set GS.base to a non-canonical value should return an error.
   ASSERT_THAT(arch_prctl(ARCH_SET_GS, kNonCanonicalGsbase),
               SyscallFailsWithErrno(EPERM));
+}
+
+// Tests that a GS base that was set without a system call doesn't reach other
+// threads.
+TEST(ArchPrctlTest, WrgsbaseIsPerThread) {
+  std::string cpuinfo;
+  ASSERT_NO_ERRNO(GetContents("/proc/cpuinfo", &cpuinfo));
+  SKIP_IF(cpuinfo.find(" fsgsbase") == std::string::npos);
+  SKIP_IF(IsRunningOnGvisor() && GvisorPlatform() != Platform::kKVM);
+
+  std::vector<std::unique_ptr<ScopedThread>> threads;
+  for (uint64_t id = 0; id < 32; id++) {
+    // Even threads always keep the initial base.
+    threads.push_back(std::make_unique<ScopedThread>([id] {
+      uint64_t want = 0;
+      for (uint64_t i = 0; i < 20000; i++) {
+        uint64_t got;
+        asm volatile("rdgsbase %0" : "=r"(got));
+        ASSERT_EQ(got, want) << "thread " << id << ", iteration " << i;
+        if (id % 2 == 1) {
+          want = i % 2 == 0 ? id << 12 : 0;
+          asm volatile("wrgsbase %0" : : "r"(want));
+        }
+        sched_yield();
+      }
+      asm volatile("wrgsbase %0" : : "r"(0ull));
+    }));
+  }
 }
 
 // Tests that ARCH_SET_GS and ARCH_GET_GS manage per-thread state independently,

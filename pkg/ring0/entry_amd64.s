@@ -47,6 +47,8 @@
 // Selectors.
 #define _KCODE 16 // +checkconst . Kcode
 #define _KDATA 24 // +checkconst . Kdata
+#define _UCODE32 35 // +checkconst . Ucode32
+#define _UDATA 43 // +checkconst . Udata
 
 // Vectors.
 #define DivideByZero               0 // +checkconst . DivideByZero
@@ -375,6 +377,17 @@ TEXT ·sysret(SB),NOSPLIT|NOFRAME,$0-32
 TEXT ·iret(SB),NOSPLIT|NOFRAME,$0-32
 	// Set application FS. We can't do this in Go because Go code needs FS.
 	MOVQ regs+8(FP), AX
+
+	// 32-bit code depends on the data segments, which other tasks may have
+	// changed. Loading FS also resets its base.
+	CMPL PTRACE_CS(AX), $_UCODE32
+	JNE flat_segments_done
+	MOVL $_UDATA, BX
+	MOVW BX, DS
+	MOVW BX, ES
+	MOVW BX, FS
+flat_segments_done:
+
 	MOVQ PTRACE_FS_BASE(AX), AX
 
 	PUSHQ AX // First argument (FS_BASE)
@@ -494,6 +507,8 @@ user:
 	BYTE $0xf3; BYTE $0x48; BYTE $0x0f; BYTE $0xae; BYTE $0xcb; // rdgsbase rbx
 	MOVQ BX, PTRACE_GS_BASE(AX)
 	SWAP_GS()
+	MOVQ ENTRY_CPU_SELF(GS), CX             // Load vCPU.
+	MOVQ BX, CPU_APP_GS_BASE(CX)            // The application may have changed it.
 	BYTE $0xf3; BYTE $0x48; BYTE $0x0f; BYTE $0xae; BYTE $0xc3; // rdfsbase rbx
 	MOVQ BX, PTRACE_FS_BASE(AX)
 
@@ -668,6 +683,8 @@ user:
 	BYTE $0xf3; BYTE $0x48; BYTE $0x0f; BYTE $0xae; BYTE $0xcb; // rdgsbase rbx
 	MOVQ BX, PTRACE_GS_BASE(AX)
 	SWAP_GS()
+	MOVQ ENTRY_CPU_SELF(GS), CX             // Load vCPU.
+	MOVQ BX, CPU_APP_GS_BASE(CX)            // The application may have changed it.
 	BYTE $0xf3; BYTE $0x48; BYTE $0x0f; BYTE $0xae; BYTE $0xc3; // rdfsbase rbx
 	MOVQ BX, PTRACE_FS_BASE(AX)
 exception_skip_gs:
