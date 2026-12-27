@@ -53,6 +53,14 @@ For Windows programs and databases:
     support for it returns `ENODEV`, and detached processes of `runsc exec` go on
     after a restore.
 
+Fixes that gVisor may want too:
+
+*   A program that needs more memory mappings than the host allows a process
+    (`vm.max_map_count`) goes on, on systrap. It gets slower at that point, so a
+    high limit is still better.
+*   On KVM, the base of the GS segment that a program has set does not reach other
+    programs of the same sandbox.
+
 Changes that gVisor takes disappear here with the next release.
 Without the new flags, checkpoints work as in gVisor.
 
@@ -100,7 +108,8 @@ secret can be guessed with a seed: use it for experiments only.
     share checkpoints between customers that must not learn anything about each
     other.
 *   Memory is only shared on the systrap and ptrace platforms, not on KVM.
-*   Tested on x86-64 only, and not with GPUs.
+*   Tested on x86-64 only, on systrap and KVM, and not with GPUs. It compiles for
+    ARM64.
 
 ## Versions
 
