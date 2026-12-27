@@ -1,11 +1,30 @@
-# Checkpoints as layers
+# simVisor
 
-This fork adds to gVisor checkpoints that contain only what changed since an
-earlier one, sandboxes that share the memory they have in common, random
-numbers that can be repeated, and what Windows programs in Wine and some
-databases need.
-It exists for [Ableger](https://github.com/replikativ/ableger), which copies
-running programs, and which also works with unmodified gVisor.
+simVisor is our fork of gVisor for programs that are copied while they run. It
+adds checkpoints that contain only what changed since an earlier one, sandboxes
+that share the memory they have in common, random numbers that can be repeated,
+and what Windows programs in Wine and some databases need. The command is still
+`runsc`.
+
+## Where it belongs
+
+simVisor runs programs and saves and restores them. It knows nothing about
+probabilities or language models. Those are in libraries above it, which can be
+used without it:
+
+| | What it does |
+|---|---|
+| [Foerster](https://github.com/replikativ/foerster) | Probabilistic programming: which copies to make, what they weigh, which go on |
+| [Spindel](https://github.com/replikativ/spindel) | Forks Clojure programs inside one process. Foerster's models run on it |
+| [Ableger](https://github.com/replikativ/ableger) | Sandboxes as immutable values for Clojure, and programs in them as Foerster models |
+| simVisor | Makes the copies of Ableger cheaper, and their random numbers repeatable |
+
+Copying a whole operating system costs much more than a fork in Spindel, so
+Foerster does not build on it. It is for programs that exist already and that
+nobody wants to port first. Ableger also works with unmodified gVisor, where each
+copy saves and loads all memory.
+
+## What it changes
 
 The branch `layers` is a gVisor release with these commits on top. For checkpoints:
 
@@ -57,13 +76,13 @@ With `--random-seed`, `getrandom`, `/dev/urandom`, `/dev/random`, `AT_RANDOM`,
 `/proc/sys/kernel/random` and the layout of address spaces are the same in every
 run. Each thread has numbers of its own, which depend on how it was started, so
 threads and processes that run at the same time don't disturb each other. The CPU
-says that it has no `RDRAND` and
-`RDSEED`. A checkpoint contains what the generator stands at, so all sandboxes
-that were restored from it draw the same numbers, until one of them writes to
-`/dev/urandom`, which changes the numbers that follow, or gets another
-`--random-seed` with `restore`.
+says that it has no `RDRAND` and `RDSEED`. A checkpoint contains the state of the
+generators, so all sandboxes that were restored from it draw the same numbers,
+until one of them writes to `/dev/urandom`, which changes the numbers that
+follow, or gets another `--random-seed` with `restore`.
 
-Clocks and the order in which threads run still differ, and with them programs
+Network ports that the kernel picks and the serial numbers of keys (`keyctl`)
+still come from the host. Clocks and the order in which threads run still differ, and with them programs
 that seed themselves from the time. Keys, tokens and all else that has to be
 secret can be guessed with a seed: use it for experiments only.
 

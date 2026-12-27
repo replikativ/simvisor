@@ -1,5 +1,5 @@
 > [!WARNING]
-> **This is an experimental fork of [gVisor](https://github.com/google/gvisor),
+> **This is simVisor, an experimental fork of [gVisor](https://github.com/google/gvisor),
 > maintained by [replikativ](https://github.com/replikativ). It is not an
 > official gVisor release, and is not affiliated with or endorsed by Google.**
 > See [LAYERS.md](LAYERS.md) for what it changes. Unless you need that, use
