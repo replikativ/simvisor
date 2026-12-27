@@ -69,6 +69,7 @@
 #include "test/util/fuse_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
+#include "test/util/memory_util.h"
 #include "test/util/mount_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
@@ -486,7 +487,8 @@ TEST(FuseTest, SharedMmapOfDirectIOFile) {
 
   auto mount_point = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   auto mount_opts =
-      absl::StrFormat("fd=%d,user_id=0,group_id=0,rootmode=40000", fd.get());
+      absl::StrFormat("fd=%d,user_id=%d,group_id=%d,rootmode=40000", fd.get(),
+                      getuid(), getgid());
   auto mount = ASSERT_NO_ERRNO_AND_VALUE(
       Mount("fuse", mount_point.path(), "fuse", MS_NODEV | MS_NOSUID,
             mount_opts, 0 /* umountflags */));
@@ -528,9 +530,10 @@ TEST(FuseTest, SharedMmapOfDirectIOFile) {
 
   FileDescriptor file_fd = ASSERT_NO_ERRNO_AND_VALUE(
       Open(JoinPath(mount_point.path(), "testfile"), O_RDONLY));
-  EXPECT_THAT(reinterpret_cast<intptr_t>(mmap(
-                  nullptr, kPageSize, PROT_READ, MAP_SHARED, file_fd.get(), 0)),
-              SyscallFailsWithErrno(ENODEV));
+  // The result is unmapped here if there is one. A mapping would keep the file
+  // open, and the server waiting for its release.
+  EXPECT_THAT(Mmap(nullptr, kPageSize, PROT_READ, MAP_SHARED, file_fd.get(), 0),
+              PosixErrorIs(ENODEV));
 
   file_fd.reset();
   fuse_server.Join();
