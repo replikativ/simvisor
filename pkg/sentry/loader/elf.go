@@ -27,7 +27,9 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/guestrand"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
@@ -595,7 +597,7 @@ func loadInitialELF(ctx context.Context, m *mm.MemoryManager, fs cpuid.FeatureSe
 	// mapping anything.
 	ac := arch.New(info.arch)
 
-	l, err := m.SetMmapLayout(ac, limits.FromContext(ctx))
+	l, err := m.SetMmapLayout(ctx, ac, limits.FromContext(ctx))
 	if err != nil {
 		ctx.Warningf("Failed to set mmap layout: %v", err)
 		return loadedELF{}, nil, err
@@ -604,7 +606,8 @@ func loadInitialELF(ctx context.Context, m *mm.MemoryManager, fs cpuid.FeatureSe
 	// PIELoadAddress tries to move the ELF out of the way of the default
 	// mmap base to ensure that the initial brk has sufficient space to
 	// grow.
-	le, err := loadParsedELF(ctx, m, fd, info, ac.PIELoadAddress(l))
+	rng := rand.RNGFrom(guestrand.FromContext(ctx))
+	le, err := loadParsedELF(ctx, m, fd, info, ac.PIELoadAddress(l, &rng))
 	return le, ac, err
 }
 

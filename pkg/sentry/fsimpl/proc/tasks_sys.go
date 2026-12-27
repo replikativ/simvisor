@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
+	"gvisor.dev/gvisor/pkg/sentry/guestrand"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -412,7 +413,7 @@ var _ dynamicInode = (*uuidData)(nil)
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (*uuidData) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	buf.WriteString(rand.UUID())
+	buf.WriteString(rand.UUIDFrom(guestrand.FromContext(ctx)))
 	buf.WriteByte('\n')
 	return nil
 }

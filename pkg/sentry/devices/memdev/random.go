@@ -17,8 +17,9 @@ package memdev
 import (
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
-	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/safemem"
+	"gvisor.dev/gvisor/pkg/sentry/guestrand"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -67,27 +68,26 @@ func (fd *randomFD) Release(context.Context) {
 
 // PRead implements vfs.FileDescriptionImpl.PRead.
 func (fd *randomFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
-	return dst.CopyOutFrom(ctx, safemem.FromIOReader{rand.Reader})
+	return dst.CopyOutFrom(ctx, safemem.FromIOReader{guestrand.FromContext(ctx)})
 }
 
 // Read implements vfs.FileDescriptionImpl.Read.
 func (fd *randomFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
-	n, err := dst.CopyOutFrom(ctx, safemem.FromIOReader{rand.Reader})
+	n, err := dst.CopyOutFrom(ctx, safemem.FromIOReader{guestrand.FromContext(ctx)})
 	fd.off.Add(n)
 	return n, err
 }
 
 // PWrite implements vfs.FileDescriptionImpl.PWrite.
 func (fd *randomFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (int64, error) {
-	// In Linux, this mixes the written bytes into the entropy pool; we just
-	// throw them away.
-	return src.NumBytes(), nil
+	return mix(ctx, src)
 }
 
 // Write implements vfs.FileDescriptionImpl.Write.
 func (fd *randomFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
-	fd.off.Add(src.NumBytes())
-	return src.NumBytes(), nil
+	n, err := mix(ctx, src)
+	fd.off.Add(n)
+	return n, err
 }
 
 // Seek implements vfs.FileDescriptionImpl.Seek.
@@ -95,4 +95,25 @@ func (fd *randomFD) Seek(ctx context.Context, offset int64, whence int32) (int64
 	// Linux: drivers/char/random.c:random_fops.llseek == urandom_fops.llseek
 	// == noop_llseek
 	return fd.off.Load(), nil
+}
+
+// mix mixes the written bytes into the random numbers that follow, as in Linux.
+// Without a seed those come from the host, which does not need them.
+func mix(ctx context.Context, src usermem.IOSequence) (int64, error) {
+	k := kernel.KernelFromContext(ctx)
+	var buf [256]byte
+	done := int64(0)
+	for src.NumBytes() > 0 {
+		n, err := src.CopyIn(ctx, buf[:])
+		k.RandomPool().Mix(buf[:n])
+		done += int64(n)
+		if err != nil && src.NumBytes() > int64(n) {
+			if done > 0 {
+				return done, nil
+			}
+			return 0, err
+		}
+		src = src.DropFirst(n)
+	}
+	return done, nil
 }

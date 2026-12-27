@@ -583,6 +583,16 @@ func (fs FeatureSet) AllowedHWCap2() uint64 {
 	return 0
 }
 
+// UnsetRandom unsets the instructions that return random numbers of the CPU.
+func (fs FeatureSet) UnsetRandom() FeatureSet {
+	s := fs.ToStatic()
+	X86FeatureRDRAND.Unset(s)
+	X86FeatureRDSEED.Unset(s)
+	sfs := s.ToFeatureSet()
+	sfs.hwCap = fs.hwCap
+	return sfs
+}
+
 // UnsetFSGSBASE unsets features that should not be exposed to the guest workload.
 func (fs FeatureSet) UnsetFSGSBASE() FeatureSet {
 	s := fs.ToStatic()

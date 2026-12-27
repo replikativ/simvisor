@@ -341,6 +341,7 @@ go_library(
     marshal = True,
     visibility = ["//:sandbox"],
     deps = [
+        "//pkg/sentry/guestrand",
         ":uncaught_signal_go_proto",
         "//pkg/abi",
         "//pkg/abi/linux",

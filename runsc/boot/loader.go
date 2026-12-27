@@ -857,6 +857,10 @@ func New(args Args) (*Loader, error) {
 		IOUringEnabled:      args.Conf.IOUring,
 		LandlockEnabled:     args.Conf.Landlock == config.LandlockEnabled,
 	}
+	if args.Conf.RandomSeed != "" {
+		log.Warningf("Random numbers of applications are predictable because of --random-seed")
+		l.k.RandomPool().Seed(args.Conf.RandomSeed)
+	}
 
 	// Create memory file.
 	mf, err := createMemoryFile(args.Conf.AppHugePages, args.HostTHP)
@@ -927,6 +931,10 @@ func New(args Args) (*Loader, error) {
 			return nil, err
 		}
 		cpufs = afs
+	}
+	if args.Conf.RandomSeed != "" {
+		// Applications use these instead of asking the kernel.
+		cpufs = cpufs.UnsetRandom()
 	}
 	// Systrap uses the GS base register for syscall patching, and must be informed
 	// via a arch_prctl(SET_GS, ...) call to safely give control of it

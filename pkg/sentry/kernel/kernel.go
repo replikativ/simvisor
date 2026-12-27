@@ -65,6 +65,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/sockfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/timerfd"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
+	"gvisor.dev/gvisor/pkg/sentry/guestrand"
 	"gvisor.dev/gvisor/pkg/sentry/hostcpu"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -315,6 +316,9 @@ type Kernel struct {
 	//
 	// +checklocks:bootIDMu
 	bootID string
+
+	// randomPool is what the random numbers for applications depend on.
+	randomPool guestrand.Pool
 
 	// nextInotifyCookie is a monotonically increasing counter used for
 	// generating unique inotify event cookies.
@@ -1355,12 +1359,17 @@ func (k *Kernel) ExtractRootfsUpperLayer(ctx context.Context, r io.Reader, async
 	return nil
 }
 
+// RandomPool returns what the random numbers for applications depend on.
+func (k *Kernel) RandomPool() *guestrand.Pool {
+	return &k.randomPool
+}
+
 // BootID returns the UUID shared by this kernel's proc mounts.
 func (k *Kernel) BootID() string {
 	k.bootIDMu.Lock()
 	defer k.bootIDMu.Unlock()
 	if k.bootID == "" {
-		k.bootID = rand.UUID()
+		k.bootID = rand.UUIDFrom(k.randomPool.RootReader())
 	}
 	return k.bootID
 }
@@ -1695,6 +1704,7 @@ func (k *Kernel) CreateProcess(args CreateProcessArgs) (*ThreadGroup, ThreadID, 
 		UserCounters:     k.GetUserCounters(args.Credentials.RealKUID),
 		Origin:           args.Origin,
 		Personality:      linux.PER_LINUX,
+		random:           guestrand.NewStream(k.randomPool.RootReader()),
 		// A task with no parent starts out with no session keyring.
 		SessionKeyring: nil,
 	}
@@ -2582,6 +2592,8 @@ func (ctx *supervisorContext) Value(key any) any {
 		return ctx.Kernel
 	case cpuid.CtxFeatureSet:
 		return ctx.Kernel.featureSet
+	case guestrand.CtxReader:
+		return ctx.Kernel.randomPool.RootReader()
 	default:
 		return nil
 	}

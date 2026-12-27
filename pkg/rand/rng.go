@@ -24,8 +24,13 @@ import (
 
 // UUID returns a random version 4 UUID.
 func UUID() string {
+	return UUIDFrom(Reader)
+}
+
+// UUIDFrom returns a version 4 UUID made of bytes from r.
+func UUIDFrom(r io.Reader) string {
 	var uuid [16]byte
-	if _, err := Read(uuid[:]); err != nil {
+	if _, err := io.ReadFull(r, uuid[:]); err != nil {
 		panic(fmt.Sprintf("failed to read random bytes for UUID: %v", err))
 	}
 	uuid[8] = (uuid[8] & 0x3f) | 0x80 // RFC 4122 variant

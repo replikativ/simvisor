@@ -16,6 +16,7 @@ package kernel
 
 import (
 	gocontext "context"
+	"io"
 	"runtime/trace"
 	"sync/atomic"
 
@@ -24,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/metric"
+	"gvisor.dev/gvisor/pkg/sentry/guestrand"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
@@ -722,6 +724,10 @@ type Task struct {
 	// +checklocks:mu
 	sessionKeyring *auth.Key
 
+	// random is where the random numbers of the task stand. It is exclusive to
+	// the task goroutine.
+	random guestrand.Stream
+
 	// personality is the task's personality(2) bits.
 	personality atomicbitops.Uint32
 
@@ -1005,6 +1011,13 @@ func (t *Task) ResetKcov() {
 		t.kcov.OnTaskExit()
 		t.kcov = nil
 	}
+}
+
+// randomReader returns random numbers for one use by the task.
+//
+// Preconditions: The caller must be running on the task goroutine.
+func (t *Task) randomReader() io.Reader {
+	return t.k.randomPool.Reader(&t.random, func() uint64 { return uint64(t.k.tasks.Root.IDOfTask(t)) })
 }
 
 // Personality returns the task's personality.
