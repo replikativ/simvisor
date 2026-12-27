@@ -306,13 +306,13 @@ func (f *MemoryFile) unchangedRanges(unloaded []baseRange) []baseRange {
 						if bytes.Equal(bs[:hostarch.PageSize], old[done:][:hostarch.PageSize]) {
 							start := job.Start + done
 							if n := len(results[i]); n != 0 && results[i][n-1].End == start {
-								results[i][n-1].End += hostarch.PageSize
+								results[i][n-1].End += uint64(hostarch.PageSize)
 							} else {
-								results[i] = append(results[i], baseRange{memmap.FileRange{start, start + hostarch.PageSize}, job.off + done})
+								results[i] = append(results[i], baseRange{memmap.FileRange{start, start + uint64(hostarch.PageSize)}, job.off + done})
 							}
 						}
 						bs = bs[hostarch.PageSize:]
-						done += hostarch.PageSize
+						done += uint64(hostarch.PageSize)
 					}
 				})
 			}

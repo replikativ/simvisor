@@ -43,7 +43,7 @@ type pageSet []uint64
 // forEachWord calls fn with the index and mask of each word that has pages in
 // fr.
 func forEachWord(fr memmap.FileRange, fn func(i int, mask uint64)) {
-	first, end := fr.Start/hostarch.PageSize, fr.End/hostarch.PageSize
+	first, end := fr.Start/uint64(hostarch.PageSize), fr.End/uint64(hostarch.PageSize)
 	for first < end {
 		n := min(64-first%64, end-first)
 		fn(int(first/64), (^uint64(0)>>(64-n))<<(first%64))
@@ -52,14 +52,14 @@ func forEachWord(fr memmap.FileRange, fn func(i int, mask uint64)) {
 }
 
 func (s *pageSet) add(fr memmap.FileRange) {
-	if words := int((fr.End/hostarch.PageSize + 63) / 64); words > len(*s) {
+	if words := int((fr.End/uint64(hostarch.PageSize) + 63) / 64); words > len(*s) {
 		*s = append(*s, make([]uint64, words-len(*s))...)
 	}
 	forEachWord(fr, func(i int, mask uint64) { (*s)[i] |= mask })
 }
 
 func (s pageSet) remove(fr memmap.FileRange) {
-	if fr.End = min(fr.End, uint64(len(s))*64*hostarch.PageSize); fr.Start >= fr.End {
+	if fr.End = min(fr.End, uint64(len(s))*64*uint64(hostarch.PageSize)); fr.Start >= fr.End {
 		return
 	}
 	forEachWord(fr, func(i int, mask uint64) { s[i] &^= mask })
@@ -67,7 +67,7 @@ func (s pageSet) remove(fr memmap.FileRange) {
 
 // split calls fn on the parts of fr in order, with in set for those in s.
 func (s pageSet) split(fr memmap.FileRange, fn func(part memmap.FileRange, in bool)) {
-	page, end := fr.Start/hostarch.PageSize, fr.End/hostarch.PageSize
+	page, end := fr.Start/uint64(hostarch.PageSize), fr.End/uint64(hostarch.PageSize)
 	for page < end {
 		first := page
 		in := s.has(page)
@@ -83,7 +83,7 @@ func (s pageSet) split(fr memmap.FileRange, fn func(part memmap.FileRange, in bo
 			page += min(uint64(bits.TrailingZeros64(word>>(page%64))), 64-page%64)
 		}
 		page = min(page, end)
-		fn(memmap.FileRange{first * hostarch.PageSize, page * hostarch.PageSize}, in)
+		fn(memmap.FileRange{first * uint64(hostarch.PageSize), page * uint64(hostarch.PageSize)}, in)
 	}
 }
 
@@ -241,7 +241,7 @@ func (f *MemoryFile) WriteUnit(fr memmap.FileRange) uint64 {
 			return onDemandWriteUnit
 		}
 	}
-	return hostarch.HugePageSize
+	return uint64(hostarch.HugePageSize)
 }
 
 // importBaseRanges returns the ranges of pages whose contents are in earlier
