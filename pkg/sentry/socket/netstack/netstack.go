@@ -378,9 +378,9 @@ func truncateInt32Result(v primitive.Int32, outLen int) (marshal.Marshallable, *
 	return &bufP, nil
 }
 
-// truncateInt32ResultIP is like truncateInt32Result, but for SOL_IP options.
-// Linux's do_ip_getsockopt() writes values that fit into a byte as a single
-// byte if the buffer is too small for an int32.
+// truncateInt32ResultIP is like truncateInt32Result, but for SOL_IP options. If
+// the buffer is too small for an int32, a value that fits into a byte is
+// returned as a single byte.
 func truncateInt32ResultIP(v primitive.Int32, outLen int) (marshal.Marshallable, *syserr.Error) {
 	if outLen > 1 && outLen < sizeOfInt32 && v >= 0 && v <= 255 {
 		outLen = 1
@@ -690,7 +690,7 @@ func (s *sock) GetSockOpt(t *kernel.Task, level, name int, outPtr hostarch.Addr,
 		}
 		return truncateInt32Result(val, outLen)
 	}
-	if level == linux.SOL_TCP && name == linux.TCP_INQ {
+	if level == linux.SOL_TCP && name == linux.TCP_INQ && socket.IsTCP(s) {
 		val := primitive.Int32(0)
 		s.readMu.Lock()
 		defer s.readMu.Unlock()
@@ -748,7 +748,7 @@ func (s *sock) SetSockOpt(t *kernel.Task, level int, name int, optVal []byte) *s
 		s.sockOptTimestamp = hostarch.ByteOrder.Uint32(optVal) != 0
 		return nil
 	}
-	if level == linux.SOL_TCP && name == linux.TCP_INQ {
+	if level == linux.SOL_TCP && name == linux.TCP_INQ && socket.IsTCP(s) {
 		if len(optVal) < sizeOfInt32 {
 			return syserr.ErrInvalidArgument
 		}
