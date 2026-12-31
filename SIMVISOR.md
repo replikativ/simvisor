@@ -55,9 +55,14 @@ For Windows programs and databases:
 
 Fixes that gVisor may want too:
 
-*   A program that needs more memory mappings than the host allows a process
-    (`vm.max_map_count`) goes on, on systrap. It gets slower at that point, so a
-    high limit is still better.
+*   On systrap, when a mapping fails with `ENOMEM`, the sandbox can drop
+    host mappings of sandbox memory, then retry the faulting page. Regular
+    file mappings keep their original alignment when retried.
+    A restored sandbox can still read that page from the shared checkpoint.
+    Recovery is best effort. It leaves device mappings and syscall trampolines
+    alone. A high `vm.max_map_count` still helps avoid repeated faults. A
+    persistent failure can fail the guest access or, if a required unmap
+    cannot complete, stop the sandbox.
 *   On KVM, the base of the GS segment that a program has set does not reach other
     programs of the same sandbox.
 
@@ -120,3 +125,26 @@ There are no security updates apart from moving to a new gVisor release.
 builds, tests and packs the result.
 
 The changes are under the [license of gVisor](LICENSE).
+
+## Checking copies under systrap
+
+From this checkout, set `ABLEGER` to an Ableger checkout with its test and
+Foerster dependencies cached, and `JDK` to a Java home. Run
+`simvisor/check-branches.sh /path/to/unpacked-build` once per build. If the
+JDK links to configuration outside its directory, pass a read-only Docker
+mount after the build directory, e.g. `-v /etc/java-27-openjdk:/etc/java-27-openjdk:ro`.
+
+The check restores four copies of a live Python process from the same
+checkpoint, writes distinct changes, and restores each incremental checkpoint.
+It checks the parent and its copies, verifies the link to the base pages,
+and rejects a missing or full-sized child pages file. Compare the change in held
+bytes from one to five live sandboxes.
+Held bytes include sandbox overhead and exclude inactive file cache. The
+machines cgroup charge includes that cache. Both exclude the Java driver.
+Neither measures just the shared guest pages.
+
+The last three lines of SMC results come from Ableger's seeded Foerster
+example with eight particles. Compare means and copy counts across builds.
+Scheduling can change timings and the number of freezes. These exercises
+run under ordinary conditions. The memory manager and systrap unit tests
+cover mapping failures without changing machine-wide limits.
