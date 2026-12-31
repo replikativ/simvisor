@@ -341,7 +341,6 @@ go_library(
     marshal = True,
     visibility = ["//:sandbox"],
     deps = [
-        "//pkg/sentry/guestrand",
         ":uncaught_signal_go_proto",
         "//pkg/abi",
         "//pkg/abi/linux",
@@ -387,6 +386,7 @@ go_library(
         "//pkg/sentry/fsimpl/sockfs",
         "//pkg/sentry/fsimpl/timerfd",
         "//pkg/sentry/fsimpl/tmpfs",
+        "//pkg/sentry/guestrand",
         "//pkg/sentry/hostcpu",
         "//pkg/sentry/inet",
         "//pkg/sentry/kernel/auth",

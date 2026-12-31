@@ -20,6 +20,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -490,9 +491,9 @@ TEST_P(IPUnboundSocketTest, ShortBufferTruncatesInt) {
 
     unsigned char get[sizeof(int)] = {0xff, 0xff, 0xff, 0xff};
     socklen_t get_len = len;
-    ASSERT_THAT(getsockopt(socket->get(), SOL_SOCKET, SO_REUSEADDR, get,
-                           &get_len),
-                SyscallSucceedsWithValue(0));
+    ASSERT_THAT(
+        getsockopt(socket->get(), SOL_SOCKET, SO_REUSEADDR, get, &get_len),
+        SyscallSucceedsWithValue(0));
     EXPECT_EQ(get_len, len);
     EXPECT_EQ(memcmp(get, want, sizeof(get)), 0);
 
@@ -507,9 +508,9 @@ TEST_P(IPUnboundSocketTest, ShortBufferTruncatesInt) {
 
     if (GetParam().domain == AF_INET6) {
       memset(get, 0xff, sizeof(get));
-      ASSERT_THAT(getsockopt(socket->get(), IPPROTO_IPV6, IPV6_V6ONLY, get,
-                             &get_len),
-                  SyscallSucceedsWithValue(0));
+      ASSERT_THAT(
+          getsockopt(socket->get(), IPPROTO_IPV6, IPV6_V6ONLY, get, &get_len),
+          SyscallSucceedsWithValue(0));
       EXPECT_EQ(get_len, len);
       EXPECT_EQ(memcmp(get, want, sizeof(get)), 0);
     } else if (!IsRunningWithHostinet()) {
