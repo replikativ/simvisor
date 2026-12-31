@@ -20,7 +20,6 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -1117,46 +1116,6 @@ func (s *subprocess) syscall(sysno uintptr, args ...arch.SyscallArgument) (uintp
 	return ret, err
 }
 
-var mappingLimitLogger = log.BasicRateLimitedLogger(time.Minute)
-
-// syscallForMapping is equivalent to syscall, for system calls that change
-// application mappings.
-//
-// The host limits the number of mappings of a process (vm.max_map_count), and
-// fails with ENOMEM when a call would exceed it, which also applies to a munmap
-// that splits a mapping. Mappings are only a cache of what the MemoryManager
-// knows, so remove them and try again. The application faults them in again.
-func (s *subprocess) syscallForMapping(sysno uintptr, args ...arch.SyscallArgument) (uintptr, error) {
-	ret, err := s.syscall(sysno, args...)
-	if err != unix.ENOMEM {
-		return ret, err
-	}
-	mappingLimitLogger.Warningf("Host refused to change mappings of a stub process, removing them. A higher vm.max_map_count may help.")
-	// Keep the usertrap table, since other threads may be running in it, and
-	// can't fault there. Splitting a mapping at its ends may fail as above until
-	// other mappings have been removed.
-	keep := usertrap.TableRange()
-	ranges := [...]hostarch.AddrRange{
-		{Start: hostarch.Addr(stubEnd), End: hostarch.Addr(maximumUserAddress)},
-		{Start: keep.End, End: hostarch.Addr(stubStart)},
-		{Start: 0, End: keep.Start},
-		{Start: keep.End, End: hostarch.Addr(stubStart)},
-	}
-	for _, ar := range ranges {
-		if ar.Length() == 0 {
-			continue
-		}
-		_, err := s.syscall(
-			unix.SYS_MUNMAP,
-			arch.SyscallArgument{Value: uintptr(ar.Start)},
-			arch.SyscallArgument{Value: uintptr(ar.Length())})
-		if err != nil && err != unix.ENOMEM {
-			return 0, err
-		}
-	}
-	return s.syscall(sysno, args...)
-}
-
 // MapFile implements platform.AddressSpace.MapFile.
 func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
 	fd, err := f.DataFD(fr)
@@ -1167,7 +1126,7 @@ func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRa
 	if precommit {
 		flags |= unix.MAP_POPULATE
 	}
-	_, err = s.syscallForMapping(
+	_, err = s.syscall(
 		unix.SYS_MMAP,
 		arch.SyscallArgument{Value: uintptr(addr)},
 		arch.SyscallArgument{Value: uintptr(fr.Length())},
@@ -1180,13 +1139,38 @@ func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRa
 
 // Unmap implements platform.AddressSpace.Unmap.
 func (s *subprocess) Unmap(addr hostarch.Addr, length uint64) {
-	_, err := s.syscallForMapping(
+	if !s.TryUnmap(addr.MustToRange(length)) {
+		panic(fmt.Sprintf("munmap(%x, %x) failed: %v", addr, length, unix.ENOMEM))
+	}
+}
+
+// TryUnmap implements platform.EvictableAddressSpace.TryUnmap.
+func (s *subprocess) TryUnmap(ar hostarch.AddrRange) bool {
+	_, err := s.syscall(
 		unix.SYS_MUNMAP,
-		arch.SyscallArgument{Value: uintptr(addr)},
-		arch.SyscallArgument{Value: uintptr(length)})
-	if err != nil && err != errDeadSubprocess {
-		// We never expect this to happen.
-		panic(fmt.Sprintf("munmap(%x, %x)) failed: %v", addr, length, err))
+		arch.SyscallArgument{Value: uintptr(ar.Start)},
+		arch.SyscallArgument{Value: uintptr(ar.Length())})
+	switch err {
+	case nil, errDeadSubprocess:
+		return true
+	case unix.ENOMEM:
+		return false
+	default:
+		panic(fmt.Sprintf("munmap(%x, %x) failed: %v", ar.Start, ar.Length(), err))
+	}
+}
+
+// Evict implements platform.EvictableAddressSpace.Evict.
+func (s *subprocess) Evict(ar hostarch.AddrRange) {
+	// A thread executing a syscall trampoline cannot fault in its code.
+	keep := usertrap.TableRange()
+	// Eviction is best-effort. Even a partial eviction may free up enough
+	// host mappings for the caller to retry the failed operation.
+	if ar.Start < keep.Start {
+		_ = s.TryUnmap(hostarch.AddrRange{Start: ar.Start, End: min(ar.End, keep.Start)})
+	}
+	if ar.End > keep.End {
+		_ = s.TryUnmap(hostarch.AddrRange{Start: max(ar.Start, keep.End), End: ar.End})
 	}
 }
 

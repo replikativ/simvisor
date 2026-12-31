@@ -16,13 +16,16 @@ package mm
 
 import (
 	"fmt"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // AddressSpace returns the platform.AddressSpace bound to mm.
@@ -70,6 +73,14 @@ func (mm *MemoryManager) UserModifiedGS(ctx context.Context) error {
 //
 // +checklocksread:mm.activeMu
 func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar hostarch.AddrRange, platformEffect memmap.MMapPlatformEffect) error {
+	return mm.mapASRangeLocked(ctx, pseg, ar, platformEffect, platformEffect == memmap.PlatformEffectDefault)
+}
+
+// mapASRangeLocked is like mapASLocked, but can suppress speculative
+// overmapping without changing the source of the mapping.
+//
+// +checklocksread:mm.activeMu
+func (mm *MemoryManager) mapASRangeLocked(ctx context.Context, pseg pmaIterator, ar hostarch.AddrRange, platformEffect memmap.MMapPlatformEffect, allowOvermap bool) error {
 	if platformEffect == memmap.PlatformEffectCommit && ar.Length() > (1<<30) {
 		// FIXME(b/445932215, b/445939339): Don't precommit very large ranges
 		// via platform.AddressSpace.MapFile() for now, since holding locks
@@ -87,7 +98,7 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 			mapAR.End = end
 		}
 	}
-	if platformEffect != memmap.PlatformEffectDefault {
+	if !allowOvermap {
 		// When explicitly committing, only map ar, since overmapping may incur
 		// unexpected resource usage. When explicitly populating, do the same
 		// since an underlying device file may be sensitive to the mapped
@@ -121,7 +132,11 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 			perms.Write = false
 		}
 		if mm.canMapLayers(pma, perms) && platformEffect == memmap.PlatformEffectDefault {
-			if err := mm.mapPrivateLayersLocked(pseg, pmaMapAR, perms); err != nil {
+			limit := pmaMapAR.End
+			if allowOvermap {
+				limit = pseg.End()
+			}
+			if err := mm.mapPrivateLayersLocked(pseg, pmaMapAR, perms, limit); err != nil {
 				return err
 			}
 		} else if perms.Any() { // MapFile precondition
@@ -167,13 +182,13 @@ func (mm *MemoryManager) canMapLayers(pma *pma, perms hostarch.AccessType) bool 
 
 // mapPrivateLayersLocked maps ar, which is in pseg, from mm.mf and the
 // checkpoint that has pages that are not loaded. It may map more than ar, as
-// far as this doesn't load pages.
+// far as limit if this does not load pages.
 //
 // +checklocksread:mm.activeMu
-func (mm *MemoryManager) mapPrivateLayersLocked(pseg pmaIterator, ar hostarch.AddrRange, perms hostarch.AccessType) error {
+func (mm *MemoryManager) mapPrivateLayersLocked(pseg pmaIterator, ar hostarch.AddrRange, perms hostarch.AccessType, limit hostarch.Addr) error {
 	for ar.Start < ar.End {
 		// Map all that follows and is contiguous in the checkpoint.
-		file, fr := mm.mf.UnloadedLayer(pseg.fileRangeOf(hostarch.AddrRange{ar.Start, pseg.End()}))
+		file, fr := mm.mf.UnloadedLayer(pseg.fileRangeOf(hostarch.AddrRange{ar.Start, limit}))
 		if file == nil {
 			file = mm.mf
 			fr.End = min(fr.End, fr.Start+uint64(ar.Length()))
@@ -184,6 +199,65 @@ func (mm *MemoryManager) mapPrivateLayersLocked(pseg pmaIterator, ar hostarch.Ad
 		ar.Start += hostarch.Addr(fr.Length())
 	}
 	return nil
+}
+
+// retryFaultLocked handles a failed platform mapping on a user fault.
+// Return the original error if there is no safe retry.
+//
+// +checklocksread:mm.activeMu
+func (mm *MemoryManager) retryFaultLocked(ctx context.Context, pseg pmaIterator, ar hostarch.AddrRange, err error) error {
+	as, ok := mm.as.(platform.EvictableAddressSpace)
+	if !ok {
+		return err
+	}
+	switch file := pseg.ValuePtr().file.(type) {
+	case *pgalloc.MemoryFile:
+		if mm.faultCooldown.CompareAndSwap(0, faultsBeforeEviction) {
+			mm.evictMappingsLocked(as)
+		} else if pseg.Range().Length() == ar.Length() {
+			return err
+		}
+		// Even without eviction, one page of a large PMA may fit.
+		// Avoid mapping later windows that could fail again.
+		return mm.mapASRangeLocked(ctx, pseg, ar, memmap.PlatformEffectDefault, false /* allowOvermap */)
+	case memmap.RetryableFile:
+		// Preserve the original alignment, including for hugetlbfs.
+		if file.CanRetryMapping() && mm.faultCooldown.CompareAndSwap(0, faultsBeforeEviction) {
+			mm.evictMappingsLocked(as)
+			return mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
+		}
+	}
+	return err
+}
+
+var evictionLogger = sync.OnceValue(func() log.Logger {
+	return log.BasicRateLimitedLogger(time.Minute)
+})
+
+// evictMappingsLocked drops only platform mappings. PMAs keep their file
+// references, permissions and copy-on-write state. Leave host files alone.
+// Even regular files, e.g. hugetlbfs, may have alignment requirements.
+//
+// +checklocksread:mm.activeMu
+func (mm *MemoryManager) evictMappingsLocked(as platform.EvictableAddressSpace) {
+	evictionLogger().Warningf("PERF: Host mapping operation failed with ENOMEM. Evicting refaultable mappings. Check vm.max_map_count.")
+	// As in invalidateLocked, include gaps between PMAs to reduce host
+	// calls for sparse mappings. Stop at every other kind of backing file.
+	var run hostarch.AddrRange
+	for seg := mm.pmas.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		if _, ok := seg.ValuePtr().file.(*pgalloc.MemoryFile); ok {
+			if run.Length() == 0 {
+				run.Start = seg.Start()
+			}
+			run.End = seg.End()
+		} else if run.Length() != 0 {
+			as.Evict(run)
+			run = hostarch.AddrRange{}
+		}
+	}
+	if run.Length() != 0 {
+		as.Evict(run)
+	}
 }
 
 // unmapASLocked removes all AddressSpace mappings for addresses in ar.
@@ -201,5 +275,17 @@ func (mm *MemoryManager) unmapASLocked(ar hostarch.AddrRange) {
 	// passed ranges that include addresses that can't be mapped by the
 	// application.
 	ar = ar.Intersect(mm.applicationAddrRange())
+	if as, ok := mm.as.(platform.EvictableAddressSpace); ok {
+		// An explicit invalidation may free space for future faults.
+		if mm.faultCooldown.Load() != 0 {
+			mm.faultCooldown.Store(0)
+		}
+		if as.TryUnmap(ar) {
+			return
+		}
+		// Even an unmap may need an extra host mapping to split a range.
+		// Eviction is best-effort, but this invalidation is mandatory.
+		mm.evictMappingsLocked(as)
+	}
 	mm.as.Unmap(ar.Start, uint64(ar.Length()))
 }
