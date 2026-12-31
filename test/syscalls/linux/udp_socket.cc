@@ -275,15 +275,14 @@ TEST_P(UdpSocketTest, TCPOptionFails) {
   for (socklen_t len : {socklen_t{1}, socklen_t{4}}) {
     SCOPED_TRACE(len);
     int val = 0;
-    EXPECT_THAT(getsockopt(sock_.get(), IPPROTO_TCP, kTcpInq, &val, &len),
-                // Newer versions of Linux return EOPNOTSUPP for IPv4.
-                SyscallFailsWithErrno(
-                    ::testing::AnyOf(ENOPROTOOPT, EOPNOTSUPP)));
+    EXPECT_THAT(
+        getsockopt(sock_.get(), IPPROTO_TCP, kTcpInq, &val, &len),
+        // Newer versions of Linux return EOPNOTSUPP for IPv4.
+        SyscallFailsWithErrno(::testing::AnyOf(ENOPROTOOPT, EOPNOTSUPP)));
   }
   constexpr int kOn = 1;
-  EXPECT_THAT(
-      setsockopt(sock_.get(), IPPROTO_TCP, kTcpInq, &kOn, sizeof(kOn)),
-      SyscallFailsWithErrno(::testing::AnyOf(ENOPROTOOPT, EOPNOTSUPP)));
+  EXPECT_THAT(setsockopt(sock_.get(), IPPROTO_TCP, kTcpInq, &kOn, sizeof(kOn)),
+              SyscallFailsWithErrno(::testing::AnyOf(ENOPROTOOPT, EOPNOTSUPP)));
 }
 
 TEST_P(UdpSocketTest, Getsockname) {

@@ -259,14 +259,14 @@ void FarCall32() {
 // 32-bit code that reads %fs:0 with a base below 4 GiB, repeatedly. It is
 // entered like kFarCall.
 constexpr char kFsLoop[] = {
-    '\x67', '\xff', '\x5c', '\x24', '\x08',           // lcall *8(%esp)
-    '\xc3',                                          // retq
-    '\x31', '\xc0',                                  // xor %eax,%eax
-    '\x64', '\x03', '\x05', '\0', '\0', '\0', '\0',  // 1: add %fs:0,%eax
-    '\x03', '\x02',                                  // add (%edx),%eax
-    '\x49',                                          // dec %ecx
-    '\x75', '\xf4',                                  // jnz 1b
-    '\xcb',                                          // lret
+    '\x67', '\xff', '\x5c', '\x24', '\x08',              // lcall *8(%esp)
+    '\xc3',                                              // retq
+    '\x31', '\xc0',                                      // xor %eax,%eax
+    '\x64', '\x03', '\x05', '\0',   '\0',   '\0', '\0',  // 1: add %fs:0,%eax
+    '\x03', '\x02',                                      // add (%edx),%eax
+    '\x49',                                              // dec %ecx
+    '\x75', '\xf4',                                      // jnz 1b
+    '\xcb',                                              // lret
 };
 
 // Returns pages for RunFsLoops. They are shared, such that MADV_DONTNEED keeps

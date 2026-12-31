@@ -3,6 +3,8 @@ skip = .git,tags,go.mod,go.sum,*/latin10k.txt,*website/assets/images/*
 # One entry per line; indentation continues the value. Lowercase entries match
 # case-insensitively; entries with a capital letter match that casing only.
 ignore-words-list =
+  # Name of the Clojure library used alongside simVisor.
+  spindel,
   # maintainer given names, see MAINTAINERS.md.
   adin,
   parth,
