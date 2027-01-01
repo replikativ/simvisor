@@ -16,13 +16,14 @@
 # Build this fork from a gVisor release and our commits on top of it. Nothing is pushed or published.
 #
 #   simvisor/release.sh move release-20270115.0    put our commits on another gVisor release, on a new branch
+#   simvisor/release.sh verify                     build and test without a release tag
 #   simvisor/release.sh build 1                    tag version 1, build, test, and pack it into $OUT
 #
 # Needs Docker. JOBS and MEMORY limit what it uses. ABLEGER, a checkout of github.com/replikativ/ableger
 # with JDK, a Java home, adds its tests. SKIP_TESTS=1 only builds.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-UPSTREAM=https://github.com/google/gvisor.git
+UPSTREAM=https://github.com/gvisor/gvisor.git
 OUT=${OUT:-$HOME/.cache/simvisor} JOBS=${JOBS:-6} MEMORY=${MEMORY:-6g}
 say() { echo "== $*"; }
 die() { echo "$*" >&2; exit 1; }
@@ -65,9 +66,28 @@ run_tests() {
     say "differential memory checks against Linux"
     local -a mounts
     read -r -a mounts <<< "${MOUNTS:-}"
-    RUNSC_DIR=$dir INCREMENTAL=1 MEM=$MEMORY sh "$ABLEGER/dev/run.sh" "$PWD/simvisor/branch-memory.clj" \
-      -e CHECK_SHARED_VIEWS=1 -v "$PWD/simvisor:/simvisor:ro" "${mounts[@]}" >"$log.branches" 2>&1 || die "Failed, see $log.branches"
+    MEM=$MEMORY bash simvisor/check-branches.sh "$dir" "${mounts[@]}" >"$log.branches" 2>&1 || die "Failed, see $log.branches"
+    grep -aE 'checks passed|sequence passed|smc secs' "$log.branches"
   fi
+}
+
+compile() {
+  local dir=$1 log=$2
+  make copy TARGETS=//:release DESTINATION="$dir" OPTIONS="-c opt --jobs=$JOBS" >"$log.build" 2>&1 || die "Failed, see $log.build"
+}
+
+verify() {
+  clean
+  : "${ABLEGER:?set ABLEGER to an Ableger checkout}" "${JDK:?set JDK to a Java home}"
+  mkdir -p "$OUT"
+  OUT=$(mktemp -d "$(realpath "$OUT")/verify-XXXXXXXX")
+  say "verification output in $OUT"
+  mkdir "$OUT/runtime"
+  compile "$OUT/runtime" "$OUT/test"
+  local version
+  version=$(git describe --always --tags --exclude 'release-*-staging' --abbrev=12 --dirty)
+  "$OUT/runtime/runsc" --version | grep -Fxq "runsc version $version" || die "Expected runtime version $version"
+  run_tests "$OUT/runtime" "$OUT/test"
 }
 
 build() {
@@ -78,7 +98,7 @@ build() {
   # The build writes the tag into the version, which also decides what checkpoints it can restore.
   [ "$(git rev-parse -q --verify "$tag^{commit}" || true)" = "$(git rev-parse HEAD)" ] || git tag -a "$tag" -m "$tag"
   mkdir -p "$dir"; say "building $tag"
-  make copy TARGETS=//:release DESTINATION="$dir" OPTIONS="-c opt --jobs=$JOBS" >"$log.build" 2>&1 || die "Failed, see $log.build"
+  compile "$dir" "$log"
   "$dir/runsc" --version | grep -q " $tag\$" || die "The version is wrong: $("$dir/runsc" --version | head -1)"
   cp LICENSE AUTHORS SIMVISOR.md "$dir/"
   [ -n "${SKIP_TESTS:-}" ] || run_tests "$dir" "$log"
@@ -96,4 +116,8 @@ build() {
   echo "gh release create $tag -R replikativ/simvisor --prerelease $OUT/$name.tar.gz $OUT/$name.tar.gz.sha256"
 }
 
-case ${1:-} in move|build) [ $# = 2 ] || die "usage: $0 move <gVisor release> | build <version>"; "$@" ;; *) die "usage: $0 move <gVisor release> | build <version>" ;; esac
+case ${1:-} in
+  verify) [ $# = 1 ] || die "usage: $0 verify"; verify ;;
+  move|build) [ $# = 2 ] || die "usage: $0 move <gVisor release> | build <version>"; "$@" ;;
+  *) die "usage: $0 verify | move <gVisor release> | build <version>" ;;
+esac
