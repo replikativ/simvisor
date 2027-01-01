@@ -48,6 +48,11 @@ run_tests() {
     say "tests of Ableger"
     RUNSC_DIR=$dir INCREMENTAL=1 MEM=$MEMORY sh "$ABLEGER/dev/test.sh" >"$log.ableger" 2>&1 || die "Failed, see $log.ableger"
     grep -aE '^Ran|failures' "$log.ableger"
+    say "differential memory checks against Linux"
+    local -a mounts
+    read -r -a mounts <<< "${MOUNTS:-}"
+    RUNSC_DIR=$dir INCREMENTAL=1 MEM=$MEMORY sh "$ABLEGER/dev/run.sh" "$PWD/simvisor/branch-memory.clj" \
+      -e CHECK_SHARED_VIEWS=1 -v "$PWD/simvisor:/simvisor:ro" "${mounts[@]}" >"$log.branches" 2>&1 || die "Failed, see $log.branches"
   fi
 }
 
