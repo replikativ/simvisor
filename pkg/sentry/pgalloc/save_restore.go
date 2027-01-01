@@ -1974,6 +1974,20 @@ func (f *MemoryFile) AsyncLoadUnit() uint64 {
 	}
 }
 
+// AwaitLoad establishes local backing for fr. Before the loader can
+// publish local pages it must revoke every shared checkpoint view of
+// those pages, including views in other address spaces. On error the
+// caller must not assume local backing is usable. AwaitLoad does not
+// acquire write ownership or mark pages as changed.
+//
+// Preconditions: A reference is held on each page in fr.
+func (f *MemoryFile) AwaitLoad(fr memmap.FileRange) error {
+	if amfl := f.asyncPageLoad.Load(); amfl != nil {
+		return amfl.awaitLoad(fr)
+	}
+	return nil
+}
+
 // AwaitLoadAll blocks until async page loading has completed. If async page
 // loading is not in progress, AwaitLoadAll returns immediately.
 func (f *MemoryFile) AwaitLoadAll() error {

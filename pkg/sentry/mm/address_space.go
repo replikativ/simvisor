@@ -64,6 +64,101 @@ func (mm *MemoryManager) UserModifiedGS(ctx context.Context) error {
 	return nil
 }
 
+// sharedFaultPlan is a hint for a single fault. Its zero value uses
+// ordinary mapping. A reader may borrow within window, falling back to
+// ordinary mapping on refusal. Without a reader, window is a local batch.
+type sharedFaultPlan struct {
+	reader pgalloc.LayerViewSpace
+	window hostarch.AddrRange
+}
+
+// planSharedFaultLocked limits both choices to the current VMA and PMA.
+// The VMA is shared and the loader supports checkpoint views.
+// The loader decides whether a view can actually be installed.
+//
+// +checklocksread:mm.mappingMu
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) planSharedFaultLocked(vseg vmaIterator, pseg pmaIterator, page hostarch.AddrRange, at hostarch.AccessType) sharedFaultPlan {
+	v := vseg.ValuePtr()
+	if (at != hostarch.Read && !at.Write) || !mm.mf.TracksChanges() || mm.p.MapUnit() != 0 {
+		return sharedFaultPlan{}
+	}
+	src, ok := v.mappable.(memmap.SharedViewSource)
+	if !ok || !src.SupportsSharedViews() {
+		return sharedFaultPlan{}
+	}
+	p := pseg.ValuePtr()
+	if p.private || p.needCOW || p.file != mm.mf || p.effectivePerms.Execute {
+		return sharedFaultPlan{}
+	}
+	as, ok := mm.as.(pgalloc.LayerViewSpace)
+	if !ok {
+		return sharedFaultPlan{}
+	}
+	window := vseg.Range().Intersect(pseg.Range())
+	if at == hostarch.Read && p.effectivePerms.Read {
+		return sharedFaultPlan{reader: as, window: window}
+	}
+	if at.Write && p.effectivePerms.Write && mm.faultCooldown.Load() == 0 {
+		return sharedFaultPlan{window: mm.writeStream.next(page, window, hostarch.Addr(mm.mf.AsyncLoadUnit()))}
+	}
+	return sharedFaultPlan{}
+}
+
+// sharedWriteStream tracks the span of adjacent write-fault windows.
+// A stale prediction can only change read-ahead within the current mapping.
+type sharedWriteStream struct {
+	span hostarch.AddrRange
+}
+
+// next returns an empty range for ordinary fault handling. Grow the next
+// mapping up to half the contiguous span, rounded down to a load unit.
+// This leaves short bursts at the normal size. Gaps reset the span.
+// Bound speculation even for long runs of strided writes.
+func (s *sharedWriteStream) next(page, window hostarch.AddrRange, unit hostarch.Addr) hostarch.AddrRange {
+	const maxBatch = 1 << 20
+	if unit == 0 || unit >= maxBatch {
+		return hostarch.AddrRange{}
+	}
+	forward := page.Start == s.span.End
+	if s.span.Length() == 0 || !window.IsSupersetOf(s.span) || (!forward && page.End != s.span.Start) {
+		start := page.Start &^ (unit - 1)
+		s.span = hostarch.AddrRange{max(start, window.Start), start + min(unit, window.End-start)}
+		return hostarch.AddrRange{}
+	}
+	size := min(hostarch.Addr(s.span.Length())/2, maxBatch)
+	size = max(unit, size&^(unit-1))
+	var batch hostarch.AddrRange
+	if forward {
+		batch = hostarch.AddrRange{page.Start, page.Start + min(window.End-page.Start, size)}
+		s.span.End = batch.End
+	} else {
+		batch = hostarch.AddrRange{page.End - min(page.End-window.Start, size), page.End}
+		s.span.Start = batch.Start
+	}
+	if size == unit {
+		return hostarch.AddrRange{}
+	}
+	return batch
+}
+
+// mapSharedFaultLocked installs the mapping for one fault. A refused read view
+// must use the normal map unit, never the speculative borrowing window.
+//
+// +checklocksread:mm.activeMu
+func (mm *MemoryManager) mapSharedFaultLocked(ctx context.Context, pseg pmaIterator, page hostarch.AddrRange, plan sharedFaultPlan) error {
+	if plan.reader == nil {
+		return mm.mapASRangeLocked(ctx, pseg, plan.window, memmap.PlatformEffectDefault, false /* allowOvermap */)
+	}
+	if !mm.mf.TrySharedView(plan.reader, plan.window, pseg.fileRangeOf(plan.window), page.Start) {
+		return mm.mapASLocked(ctx, pseg, page, memmap.PlatformEffectDefault)
+	}
+	if ctx.Killed() {
+		return linuxerr.EINTR
+	}
+	return nil
+}
+
 // mapASLocked maps addresses in ar into mm.as.
 //
 // Preconditions:

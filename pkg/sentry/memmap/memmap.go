@@ -106,6 +106,15 @@ type Mappable interface {
 	InvalidateUnsavable(ctx context.Context) error
 }
 
+// SharedViewSource is an optional Mappable capability. If SupportsSharedViews
+// returns true, all accesses to local backing of its translations must
+// synchronize with the MemoryFile page loader. This permits revocable,
+// read-only checkpoint mappings until the first demand for local backing.
+// SupportsSharedViews must not take locks or block.
+type SharedViewSource interface {
+	SupportsSharedViews() bool
+}
+
 // Translations are returned by Mappable.Translate.
 type Translation struct {
 	// Source is the translated range in the Mappable.

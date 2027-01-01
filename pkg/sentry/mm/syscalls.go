@@ -27,7 +27,6 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
-	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 )
 
 // After eviction, allow a working set to rebuild before another eviction.
@@ -62,39 +61,25 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 		return err
 	}
 
-	// Only data reads may borrow. Writes can use a larger local mapping. Limit any
-	// speculative mapping to the same VMA and translation.
-	var shared hostarch.AddrRange
-	if !vseg.ValuePtr().private && (at == hostarch.Read || at.Write) && mm.mf.SharedViewsEnabled() && mm.mf.TracksChanges() && mm.p.MapUnit() == 0 {
-		if src, ok := vseg.ValuePtr().mappable.(interface{ SupportsSharedViews() bool }); ok && src.SupportsSharedViews() {
-			shared = vseg.Range()
-		}
-	}
-
 	// Ensure that we have a usable pma.
 	mm.activeMu.Lock()
 	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */)
-	mm.mappingMu.RUnlock()
 	if err != nil {
+		mm.mappingMu.RUnlock()
 		mm.activeMu.Unlock()
 		return err
 	}
-
 	var plan sharedFaultPlan
-	if shared.Length() != 0 {
-		plan = mm.planSharedFaultLocked(pseg, shared, ar, at)
+	if !vseg.ValuePtr().private && mm.mf.SharedViewsEnabled() {
+		plan = mm.planSharedFaultLocked(vseg, pseg, ar, at)
 	}
+	mm.mappingMu.RUnlock()
 	mm.activeMu.DowngradeLock()
 
-	switch {
-	case plan.reader != nil && mm.mf.TrySharedView(plan.reader, plan.window, pseg.fileRangeOf(plan.window), addr):
-		if ctx.Killed() {
-			err = linuxerr.EINTR
-		}
-	case plan.window.Length() != 0 && plan.reader == nil:
-		err = mm.mapASRangeLocked(ctx, pseg, plan.window, memmap.PlatformEffectDefault, false /* allowOvermap */)
-	default:
+	if plan.window.Length() == 0 {
 		err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
+	} else {
+		err = mm.mapSharedFaultLocked(ctx, pseg, ar, plan)
 	}
 	cooldown := mm.faultCooldown.Load()
 	if err != nil && linuxerr.Equals(linuxerr.ENOMEM, err) {
@@ -106,74 +91,6 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	}
 	mm.activeMu.RUnlock()
 	return err
-}
-
-// sharedFaultPlan is a hint for a single fault. Its zero value uses
-// ordinary mapping. A reader may borrow within window, falling back to
-// ordinary mapping on refusal. Without a reader, window is a local batch.
-type sharedFaultPlan struct {
-	reader pgalloc.LayerViewSpace
-	window hostarch.AddrRange
-}
-
-// planSharedFaultLocked limits both choices to the current VMA and PMA.
-// The loader decides whether a view can actually be installed.
-//
-// +checklocks:mm.activeMu
-func (mm *MemoryManager) planSharedFaultLocked(pseg pmaIterator, shared, page hostarch.AddrRange, at hostarch.AccessType) sharedFaultPlan {
-	p := pseg.ValuePtr()
-	if p.private || p.needCOW || p.file != mm.mf || p.effectivePerms.Execute {
-		return sharedFaultPlan{}
-	}
-	as, ok := mm.as.(pgalloc.LayerViewSpace)
-	if !ok {
-		return sharedFaultPlan{}
-	}
-	window := shared.Intersect(pseg.Range())
-	if at == hostarch.Read && p.effectivePerms.Read {
-		return sharedFaultPlan{reader: as, window: window}
-	}
-	if at.Write && p.effectivePerms.Write && mm.faultCooldown.Load() == 0 {
-		return sharedFaultPlan{window: mm.writeStream.next(page, window, hostarch.Addr(mm.mf.AsyncLoadUnit()))}
-	}
-	return sharedFaultPlan{}
-}
-
-// sharedWriteStream tracks the span of adjacent write-fault windows.
-// A stale prediction can only change read-ahead within the current mapping.
-type sharedWriteStream struct {
-	span hostarch.AddrRange
-}
-
-// next returns an empty range for ordinary fault handling. Grow the next
-// mapping up to half the contiguous span, rounded down to a load unit.
-// This leaves short bursts at the normal size. Gaps reset the span.
-// Bound speculation even for long runs of strided writes.
-func (s *sharedWriteStream) next(page, window hostarch.AddrRange, unit hostarch.Addr) hostarch.AddrRange {
-	const maxBatch = 1 << 20
-	if unit == 0 || unit >= maxBatch {
-		return hostarch.AddrRange{}
-	}
-	forward := page.Start == s.span.End
-	if s.span.Length() == 0 || !window.IsSupersetOf(s.span) || (!forward && page.End != s.span.Start) {
-		start := page.Start &^ (unit - 1)
-		s.span = hostarch.AddrRange{max(start, window.Start), start + min(unit, window.End-start)}
-		return hostarch.AddrRange{}
-	}
-	size := min(hostarch.Addr(s.span.Length())/2, maxBatch)
-	size = max(unit, size&^(unit-1))
-	var batch hostarch.AddrRange
-	if forward {
-		batch = hostarch.AddrRange{page.Start, page.Start + min(window.End-page.Start, size)}
-		s.span.End = batch.End
-	} else {
-		batch = hostarch.AddrRange{page.End - min(page.End-window.Start, size), page.End}
-		s.span.Start = batch.Start
-	}
-	if size == unit {
-		return hostarch.AddrRange{}
-	}
-	return batch
 }
 
 // MMap establishes a memory mapping.
