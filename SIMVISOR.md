@@ -1,28 +1,29 @@
-# simVisor
+# simVisor runtime guide
 
-simVisor is our fork of gVisor for programs that are copied while they run. It
-adds checkpoints that contain only what changed since an earlier one, sandboxes
-that share the memory they have in common, random numbers that can be repeated,
-and what Windows programs in Wine and some databases need. The command is still
-`runsc`.
+A checkpoint records the state of a running sandbox. A branch is another
+sandbox restored from that checkpoint under a new container ID. The original
+can continue running, and each branch can become the parent of further copies.
+
+Start with [two branches](#usage), read the [limits](#limits) before using
+your own data, or [run the branch checks](#checking-copies-under-systrap)
+to see how much memory and storage a workload uses.
 
 ## Where it belongs
 
-simVisor runs programs and saves and restores them. It knows nothing about
-probabilities or language models. Those are in libraries above it, which can be
-used without it:
+simVisor implements checkpoint and restore in `runsc`. You can use the CLI
+directly. The Clojure libraries cover different parts of an experiment.
 
-| | What it does |
+| If you want to… | Use |
 |---|---|
-| [Foerster](https://github.com/replikativ/foerster) | Probabilistic programming: which copies to make, what they weigh, which go on |
-| [Spindel](https://github.com/replikativ/spindel) | Forks Clojure programs inside one process. Foerster's models run on it |
-| [Ableger](https://github.com/replikativ/ableger) | Sandboxes as immutable values for Clojure, and programs in them as Foerster models |
-| simVisor | Makes the copies of Ableger cheaper, and their random numbers repeatable |
+| Save a Linux process tree and resume it more than once | simVisor |
+| Manage live sandboxes, immutable snapshots and their lifetimes from Clojure | [Ableger](https://github.com/replikativ/ableger) |
+| Fork a Clojure computation inside a single process | [Spindel](https://github.com/replikativ/spindel) |
+| Assign weights to alternative outcomes and resample them | [Foerster](https://github.com/replikativ/foerster) |
 
-Copying a whole operating system costs much more than a fork in Spindel, so
-Foerster does not build on it. It is for programs that exist already and that
-nobody wants to port first. Ableger also works with unmodified gVisor, where each
-copy saves and loads all memory.
+Forking a Clojure computation inside Spindel usually costs less than copying
+a sandbox. Use a sandbox when you need to preserve the state of an existing
+program, including its native libraries. Ableger also supports upstream
+gVisor with full checkpoints.
 
 ## What it changes
 
@@ -66,19 +67,46 @@ Fixes that gVisor may want too:
 *   On KVM, the base of the GS segment that a program has set does not reach other
     programs of the same sandbox.
 
-Changes that gVisor takes disappear here with the next release.
-Without the new flags, checkpoints work as in gVisor.
-
 ## Usage
 
+Restore requires a rootful sandbox. Use the same privileged shell, runtime
+build, state directory and platform settings throughout. Put the directory
+containing the chosen `runsc` first on `PATH` and check `runsc --version`.
+
+Start with a suitable OCI bundle in `$PWD/bundle`, a read-only root
+filesystem and a long-running process that can resume without reconnecting
+to outside services. Run `runsc run --bundle="$PWD/bundle" --detach box`
+if the original container is not already running. Choose a directory where
+`base` and `next` do not exist and use fresh container IDs for the branches.
+
 ```sh
-# a running container: a complete checkpoint, and later one with the changes
-runsc checkpoint --image-path=a --compression=none --leave-running --rebase box
-runsc checkpoint --image-path=b --compression=none --leave-running --rebase --incremental box
-# b needs the pages of a
-ln a/pages.img b/base_0.img
-runsc restore --image-path=b --on-demand --bundle=... copy
+# Save a full checkpoint. Track changes in the running original.
+runsc checkpoint --image-path=base --compression=none --leave-running --rebase box
+
+# After the program makes progress, save its changes.
+runsc checkpoint --image-path=next --compression=none --leave-running --incremental box
+ln base/pages.img next/base_0.img
+
+# Start two independent continuations of the same saved state.
+runsc restore --image-path=next --bundle="$PWD/bundle" --on-demand --detach branch-a
+runsc restore --image-path=next --bundle="$PWD/bundle" --on-demand --detach branch-b
+runsc list
 ```
+
+Look for `box`, `branch-a` and `branch-b` in the running state. The hard link
+lets both restores read unchanged memory from the original pages file. Both
+directories must be on the same filesystem for this command. Keep the files
+immutable while any copy depends on them.
+
+The second checkpoint omits `--rebase`, so the original continues to track
+changes relative to `base`. Add `--rebase` to that checkpoint if the next
+incremental save of `box` should instead build on `next`.
+
+A checkpoint does not provide a private copy of an external database, a
+writable host mount or a network service. Isolate those resources yourself
+or supply them through a driver such as Ableger. To remove just the two
+example branches, run `runsc delete --force branch-a` and
+`runsc delete --force branch-b`.
 
 An incremental checkpoint needs the pages files of all earlier ones that it is
 based on, as `base_0.img` (the oldest), `base_1.img` and so on.
@@ -193,13 +221,30 @@ secret can be guessed with a seed: use it for experiments only.
 
 ## Versions
 
-Tags are named after the gVisor release and the version of the changes, like
-`release-20261226.0-simvisor.2`. Releases have builds and their SHA-256 checksums.
-There are no security updates apart from moving to a new gVisor release.
-`simvisor/release.sh move` puts the changes on one, and `simvisor/release.sh build`
-builds, tests and packs the result.
+A tag such as `release-20261226.0-simvisor.3` identifies both the upstream
+gVisor release and the revision of the fork. The `simvisor` branch can be
+ahead of the latest [published build](https://github.com/replikativ/simvisor/releases).
+Archive the matching runtime with any checkpoints you intend to keep.
 
-The changes are under the [license of gVisor](LICENSE).
+The fork receives upstream fixes when we move to a newer gVisor release.
+We carry changes for branching here and submit generally useful fixes to
+gVisor separately. At each update, check which patches upstream has adopted
+and remove duplicates from the fork.
+
+The release script identifies the current base by its upstream tag. A
+fresh clone of the fork may only have simVisor tags. Fetch the matching
+upstream tag before using the script. For this checkout, run
+`git fetch https://github.com/gvisor/gvisor.git tag release-20261231.0`.
+Confirm that `git merge-base --is-ancestor release-20261231.0 HEAD` succeeds.
+
+For maintainers, `simvisor/release.sh move <upstream-tag>` replays the
+changes on a new local branch. Review the result before running
+`simvisor/release.sh build <revision>`. The build command creates a local
+tag, runs tests and packages the binaries and checksums. Publication is a
+separate step. See the [release script](https://github.com/replikativ/simvisor/blob/simvisor/simvisor/release.sh)
+for build settings.
+
+The fork uses the [gVisor license](LICENSE).
 
 ## Checking copies under systrap
 
