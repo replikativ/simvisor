@@ -1572,6 +1572,7 @@ func (as *layerAddressSpace) Release() {}
 
 func TestCheckpointCopyRange(t *testing.T) {
 	const batch = 256 << 10
+	unit := max(16<<10, pageSizeAddr)
 	r := func(start, end hostarch.Addr) hostarch.AddrRange {
 		return hostarch.AddrRange{start, end}
 	}
@@ -1581,7 +1582,8 @@ func TestCheckpointCopyRange(t *testing.T) {
 		available, request hostarch.AddrRange
 		want               hostarch.AddrRange
 	}{
-		{"First", r(0, huge), r(0, pageSizeAddr), r(0, max(16<<10, pageSizeAddr))},
+		{"First", r(0, huge), r(0, pageSizeAddr), r(0, unit)},
+		{"AcrossBoundary", r(0, huge), r(batch-pageSizeAddr, batch+pageSizeAddr), r(batch-unit, batch+unit)},
 		{"Scattered", r(pageSizeAddr, huge), r(batch, batch+pageSizeAddr), r(batch, 2*batch)},
 		{"Forward", r(batch, huge), r(batch, batch+pageSizeAddr), r(batch, 1<<20)},
 		{"Backward", r(0, huge-batch), r(huge-batch-pageSizeAddr, huge-batch), r(huge-1<<20, huge-batch)},
@@ -1753,9 +1755,29 @@ func TestUnloadedPages(t *testing.T) {
 		if mm.mf.HasUniqueRef(last) {
 			t.Error("a short burst unnecessarily copied the last page of the huge page")
 		}
+		// A read pin across a copy boundary in the intact second huge
+		// page must follow writes without unsharing distant pages.
+		mid := addr + huge + huge/2
+		pinAR := hostarch.AddrRange{mid - pageSizeAddr, mid + pageSizeAddr}
+		prs, err := mm.Pin(ctx, pinAR, hostarch.Read, false /* ignorePermissions */)
+		if err != nil {
+			t.Fatalf("Pin: %v", err)
+		}
+		defer Unpin(prs)
+		write(pinAR.Start, pinAR.End)
+		var pinned []byte
+		for _, pr := range prs {
+			pinned = append(pinned, readPinnedRange(t, pr)...)
+		}
+		if !bytes.Equal(pinned, bytes.Repeat([]byte{2}, int(pinAR.Length()))) {
+			t.Error("read pin did not observe the writes across the copy boundary")
+		}
+		if mm.mf.HasUniqueRef(memmap.FileRange{fr.End - pageSize, fr.End}) {
+			t.Error("pin or write unnecessarily copied the last page")
+		}
 		// A write spanning multiple copy units must still copy every requested page.
-		write(burstEnd, addr+huge+pageSizeAddr)
-		check(t, mm, as, addr, hostarch.AddrRange{addr, addr + huge + pageSizeAddr}, 2)
+		write(burstEnd, pinAR.Start)
+		check(t, mm, as, addr, hostarch.AddrRange{addr, pinAR.End}, 2)
 		orig := make([]byte, size)
 		if n, err := unix.Pread(mm.mf.FD(), orig, int64(fr.Start)); err != nil || n != len(orig) {
 			t.Fatalf("Pread: got (%d, %v), want (%d, nil)", n, err, len(orig))
