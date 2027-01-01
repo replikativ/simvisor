@@ -1150,19 +1150,21 @@ func tryPopulate(b safemem.Block) bool {
 }
 
 // Decommit uncommits the given pages, causing them to become zeroed.
+// If local backing cannot be established, it returns the load error
+// without zeroing the range or changing its commitment accounting.
 //
 // Preconditions:
 //   - fr.Start and fr.End must be page-aligned.
 //   - fr.Length() > 0.
 //   - At least one reference must be held on all pages in fr.
-func (f *MemoryFile) Decommit(fr memmap.FileRange) {
+func (f *MemoryFile) Decommit(fr memmap.FileRange) error {
 	if !fr.WellFormed() || fr.Length() == 0 || !hostarch.IsPageAligned(fr.Start) || !hostarch.IsPageAligned(fr.End) {
 		panic(fmt.Sprintf("invalid range: %v", fr))
 	}
 
 	// A load that finishes later would undo the decommitment.
 	if err := f.AwaitLoad(fr); err != nil {
-		log.Warningf("Loading %v before decommitting it failed: %v", fr, err)
+		return err
 	}
 	f.decommitOrManuallyZero(fr)
 
@@ -1184,6 +1186,7 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
 		ma.commitSeq = f.commitSeq
 		return true
 	})
+	return nil
 }
 
 func (f *MemoryFile) commitFile(fr memmap.FileRange) error {

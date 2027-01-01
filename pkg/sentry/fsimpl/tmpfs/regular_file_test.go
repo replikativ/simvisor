@@ -19,8 +19,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"testing"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -31,6 +33,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -646,5 +649,110 @@ func BenchmarkDiskBackedWrite(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// blockedView simulates a platform that cannot revoke a mapping yet.
+type blockedView struct{ blocked bool }
+
+func (*blockedView) MapCheckpointView(hostarch.Addr, memmap.File, memmap.FileRange) error {
+	return nil
+}
+
+func (v *blockedView) TryUnmap(hostarch.AddrRange) bool { return !v.blocked }
+
+// TestSharedViewWriteFailure exercises the handoff from the checkpoint
+// loader to tmpfs. Both operations need the same borrowed partial page.
+func TestSharedViewWriteFailure(t *testing.T) {
+	ctx := contexttest.Context(t)
+	fd, cleanup, err := newFileFD(ctx, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	defer fd.DecRef(ctx)
+	data := bytes.Repeat([]byte{42}, 100)
+	if n, err := fd.PWrite(ctx, usermem.BytesIOSequence(data), 0, vfs.WriteOptions{}); err != nil || n != int64(len(data)) {
+		t.Fatalf("initial write: (%d, %v)", n, err)
+	}
+	rf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile)
+	rf.dataMu.RLock()
+	fr := rf.data.FirstSegment().FileRange()
+	rf.dataMu.RUnlock()
+
+	// Keep the inode and its offset, replacing only the backing file
+	// with an on-demand restore of the same data.
+	path := filepath.Join(t.TempDir(), "pages")
+	open := func() int32 {
+		n, err := unix.Open(path, unix.O_CREAT|unix.O_RDWR, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return int32(n)
+	}
+	src := rf.inode.fs.mf
+	t.Cleanup(src.Destroy)
+	var metadata bytes.Buffer
+	done := make(chan error, 1)
+	save, err := pgalloc.StartAsyncPagesFileSave(stateio.NewPagesFileFDWriterDefault(open()), func(err error) { done <- err })
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = src.SaveTo(ctx, &metadata, &pgalloc.SaveOpts{PagesFile: save})
+	save.MemoryFilesDone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	dst := pgalloc.MemoryFileFromContext(contexttest.Context(t))
+	defer dst.Destroy()
+	load, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewPagesFileFDReaderDefault(open(), 1), func(err error) { done <- err }, nil, pgalloc.AsyncPagesFileLoadOpts{OnDemand: true, SharedViews: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = dst.LoadFrom(ctx, &metadata, &pgalloc.LoadOpts{PagesFile: load})
+	load.MemoryFilesDone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.LayerFiles().Close()
+	defer func() {
+		dst.DecRef(fr)
+		if err := <-done; err != nil {
+			t.Errorf("loading pages: %v", err)
+		}
+	}()
+	rf.inode.fs.mf = dst
+	defer func() { rf.inode.fs.mf = src }()
+	view := &blockedView{blocked: true}
+	if !dst.TrySharedView(view, hostarch.Addr(0).MustToRange(fr.Length()), fr, 0) {
+		t.Fatal("missing checkpoint view")
+	}
+	defer dst.ForgetSharedViews(view, hostarch.AddrRange{})
+	if err := fd.SetStat(ctx, vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: 50}}); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("truncate: got %v, want ENOMEM", err)
+	}
+	if got := rf.size.Load(); got != uint64(len(data)) {
+		t.Fatalf("failed truncate changed size to %d", got)
+	}
+	write := func() (int64, error) {
+		return fd.PWrite(ctx, usermem.BytesIOSequence([]byte{99}), 200, vfs.WriteOptions{})
+	}
+	if n, err := write(); n != 0 || !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("blocked write: got (%d, %v), want (0, ENOMEM)", n, err)
+	}
+	if got := rf.size.Load(); got != uint64(len(data)) {
+		t.Errorf("failed write changed size to %d", got)
+	}
+	view.blocked = false
+	if n, err := write(); n != 1 || err != nil {
+		t.Fatalf("retry: got (%d, %v), want (1, nil)", n, err)
+	}
+	want := append(append(data, make([]byte, 100)...), 99)
+	got := make([]byte, len(want))
+	if n, err := fd.PRead(ctx, usermem.BytesIOSequence(got), 0, vfs.ReadOptions{}); n != int64(len(want)) || err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("read after retry: (%d, %v), data %v", n, err, got)
 	}
 }
