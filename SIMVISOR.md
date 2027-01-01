@@ -34,9 +34,9 @@ The branch `simvisor` is a gVisor release with these commits on top. For checkpo
 2.  **Continue from a checkpoint.** With `runsc checkpoint --leave-running
     --rebase`, a sandbox that keeps running saves only what changed since its
     last checkpoint.
-3.  **Shared memory.** Memory that was restored on demand and is only read stays
-    in the page cache of the host, once for all sandboxes that were restored from
-    the same checkpoint.
+3.  **Sharing checkpoint pages.** On systrap, eligible private copy-on-write
+    pages restored on demand can stay in the host page cache until written.
+    All restores from the same checkpoint can read those pages.
 4.  **Repeatable random numbers.** `runsc --random-seed=X run` makes the random
     numbers that programs get from the kernel a function of `X`.
 
@@ -82,6 +82,81 @@ runsc restore --image-path=b --on-demand --bundle=... copy
 
 An incremental checkpoint needs the pages files of all earlier ones that it is
 based on, as `base_0.img` (the oldest), `base_1.img` and so on.
+
+## Shared memory on restore
+
+With systrap, `restore --on-demand` uses adaptive loading by default.
+Neither the application nor the caller needs to select a policy. The
+optimization applies to eligible non-executable shared mappings of
+in-memory tmpfs files, including shared anonymous memory. Applications
+can keep writing their files and need no file seals.
+
+A read fault can map immutable checkpoint data directly. Before a write,
+pin or file operation needs local backing, the loader removes overlapping
+views in this sandbox. Processes in the sandbox see the same changes.
+Other restores keep their own state. The loader tracks at most 4,096
+views per memory file and falls back to ordinary local loading when it
+cannot add a view. If it cannot remove a required view, the access can
+fail to prevent stale reads.
+
+A write fault at either edge of a run can extend the mapping by half
+the span so far, rounded down to a load unit and capped at 1 MiB per
+fault. The span includes speculative pages, so a single write at the
+opposite edge of a long run can also load up to 1 MiB. Short runs use
+ordinary mapping. A gap restarts the prediction.
+
+Scanning and then overwriting all pages can cost more than loading
+locally on first access. A write to a widely shared page can also take
+longer because the loader must revoke all its aliases. To diagnose a
+regression or disable both optimizations, use
+`runsc --experimental-shared-checkpoint-views=local restore --on-demand`
+when restoring into a new sandbox. If you create the sandbox separately,
+pass the flag to `runsc create` instead. The sandbox retains the policy
+selected at creation. Both settings use the same loader and checkpoint
+format. The flag accepts `adaptive` to select the default explicitly.
+
+### Mapping lifetime
+
+The file's MappingSet records guest mappings. The memory manager keeps
+the translation to sandbox memory even when a read fault maps checkpoint
+pages in the host. Only the page loader knows which ranges remain
+unloaded. Its view records track temporary host mappings, including
+reservations in flight. They do not change the file's translation.
+
+The loader reserves a view before mapping and drops its lock for platform
+calls. Before local access, MemoryFile.AwaitLoad must revoke overlapping
+views across the sandbox. It can fail. It does not give a writer ownership
+of private copy-on-write pages. DataFD and MapInternal use this same gate.
+A partial truncate prepares the retained page before publishing the new size.
+
+An explicit unmap removes whole overlapping views. Before address space
+reuse the memory manager drops all remaining records for that space.
+Best-effort host eviction can leave a conservative record. A later read
+can fall back to local loading. Calling MappingSpace.Invalidate from a
+fault to remove aliases would require taking other memory managers'
+active locks while holding the faulting memory manager's lock.
+
+## Measuring a restore
+
+Run `runsc events --stats <sandbox-id>` on the running root container of
+an on-demand restore. Compare `data.restore` before and after the work of
+interest. Counters start fresh for each restore and remain available after
+loading finishes. They cover the sandbox's main memory file.
+
+*   `loaded_bytes` counts bytes read into local backing by the page loader.
+    `waits` counts completed waits for loads and `wait_ns` sums their times.
+    Concurrent waits overlap. These times exclude revocation.
+*   `views` and `view_bytes` count successful shared checkpoint mappings.
+    Aliases and repeated mappings count again, so these numbers cannot
+    tell how much memory was saved. Compare the host cgroup's
+    `memory.current` or Ableger's held bytes across runs. Guest memory
+    usage can include pages the sandbox has not yet loaded.
+*   `revoked_views` counts mappings removed to establish local backing.
+    `revocation_failures` counts failed requests to remove those mappings.
+
+For example, a scan with many views and few loaded bytes can be cheap,
+but check the next update too. A writer may have to load much of what
+the scan could borrow.
 
 ## Random numbers
 
@@ -142,6 +217,13 @@ bytes from one to five live sandboxes.
 Held bytes include sandbox overhead and exclude inactive file cache. The
 machines cgroup charge includes that cache. Both exclude the Java driver.
 Neither measures just the shared guest pages.
+
+The branch check also runs seeded shared-memory operations on Linux
+and on two generations of restored sandboxes with the default and the
+local override. Two processes check shared bytes after synchronized
+writes. The test compares each sequence with Linux and checks that
+default restores actually borrow and revoke views. The release script
+runs these checks when ABLEGER is set.
 
 The last three lines of SMC results come from Ableger's seeded Foerster
 example with eight particles. Compare means and copy counts across builds.

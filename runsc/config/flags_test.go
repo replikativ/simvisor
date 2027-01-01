@@ -111,3 +111,42 @@ func TestDoNotAddNewFlagsToAllowlist(t *testing.T) {
 		t.Errorf("Cannot add new boolean flags to allowlist")
 	}
 }
+
+func TestSharedViewPolicy(t *testing.T) {
+	const name = "experimental-shared-checkpoint-views"
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	RegisterFlags(fs)
+	var zero SharedViewPolicy
+	if zero != SharedAdaptive || zero.String() != "adaptive" {
+		t.Errorf("zero policy = %v, want adaptive", zero)
+	}
+	for _, key := range []string{"", "local", "adaptive"} {
+		if key != "" {
+			if err := fs.Set(name, key); err != nil {
+				t.Fatal(err)
+			}
+		}
+		conf, err := NewFromFlags(fs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := conf.SharedCheckpointViews.String(); key != "" && got != key {
+			t.Errorf("policy %q serialized as %q", key, got)
+		}
+		if got := conf.UseSharedCheckpointViews(true); got != (key != "local") {
+			t.Errorf("on-demand restore with policy %q: got shared views %t", key, got)
+		}
+		if conf.UseSharedCheckpointViews(false) {
+			t.Errorf("policy %q enabled shared views without on-demand restore", key)
+		}
+		for _, platform := range []string{"kvm", "ptrace"} {
+			conf.Platform = platform
+			if conf.UseSharedCheckpointViews(true) {
+				t.Errorf("policy %q enabled shared views on %s", key, platform)
+			}
+		}
+	}
+	if fs.Set(name, "read") == nil {
+		t.Error("accepted unknown policy")
+	}
+}

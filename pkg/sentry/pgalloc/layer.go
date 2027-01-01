@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"fmt"
 	"math/bits"
+	"slices"
+	"sort"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -222,7 +224,7 @@ func (f *MemoryFile) UnloadedLayer(fr memmap.FileRange) (memmap.File, memmap.Fil
 	return layerFile{fd: int(fd)}, memmap.FileRange{fdOff, fdOff + min(end, fr.End) - fr.Start}
 }
 
-// MapsLayers returns true if UnloadedLayer ever returned a file.
+// MapsLayers reports whether checkpoint pages may be mapped in an address space.
 func (f *MemoryFile) MapsLayers() bool {
 	return f.mapsLayers.Load()
 }
@@ -303,4 +305,252 @@ func (apfl *AsyncPagesFileLoad) CheckSize(want uint64) error {
 		return fmt.Errorf("pages file has %d bytes, expected %d", got, want)
 	}
 	return nil
+}
+
+// LayerViewSpace supports revocable read-only views. The dynamic value
+// must be a pointer identifying one live address space. Neither operation
+// can depend on a request to the loader.
+type LayerViewSpace interface {
+	MapCheckpointView(hostarch.Addr, memmap.File, memmap.FileRange) error
+	TryUnmap(hostarch.AddrRange) bool
+}
+
+type layerView struct {
+	ar hostarch.AddrRange
+	fr memmap.FileRange
+}
+
+const maxSharedViews = 4096
+
+// spaceViews holds disjoint ranges sorted by virtual address. A non-nil
+// busy channel reserves this address space until the platform call ends.
+// Waiters recheck the registry after waking, including on failed calls.
+type spaceViews struct {
+	ranges []layerView
+	busy   chan struct{}
+}
+
+// SharedViewsEnabled reports whether this loader allows revocable views.
+func (f *MemoryFile) SharedViewsEnabled() bool {
+	a := f.asyncPageLoad.Load()
+	return a != nil && a.pf.sharedViews && a.pf.onDemand && a.pf.layerFiles != nil
+}
+
+// TrySharedView installs a read-only alias of unloaded shared memory on a
+// read fault. A false result requires normal mapping through f.
+//
+// Preconditions:
+//   - ar maps fr, includes addr, and is readable. All pages are referenced.
+//   - Every consumer of local backing must call AwaitLoad before use,
+//     directly or through DataFD or MapInternal.
+//   - The caller must forget views on unmap and before address space reuse.
+func (f *MemoryFile) TrySharedView(as LayerViewSpace, ar hostarch.AddrRange, fr memmap.FileRange, addr hostarch.Addr) bool {
+	amfl := f.asyncPageLoad.Load()
+	if amfl == nil || !amfl.pf.sharedViews || !amfl.pf.onDemand || amfl.pf.layerFiles == nil {
+		return false
+	}
+	pf := amfl.pf
+	pf.mu.Lock()
+	defer pf.mu.Unlock()
+	if amfl.viewCount >= maxSharedViews || amfl.revoking != 0 || pf.err() != nil {
+		return false
+	}
+	off := fr.Start + uint64(addr-ar.Start)
+	seg := amfl.unloaded.FindSegment(off)
+	if !seg.Ok() || seg.ValuePtr().started || len(seg.ValuePtr().waiters) != 0 {
+		return false
+	}
+	const size = 2 << 20
+	base := off &^ uint64(size-1)
+	part := seg.Range().Intersect(fr).Intersect(memmap.FileRange{base, base + size})
+	if amfl.views == nil {
+		amfl.views = make(map[LayerViewSpace]*spaceViews)
+	}
+	s := amfl.views[as]
+	if s == nil {
+		s = &spaceViews{}
+		amfl.views[as] = s
+	}
+	if s.busy != nil {
+		return false
+	}
+	// A translation can grow around a previous view. Clip the new
+	// mapping to the gap containing the fault, keeping file offsets
+	// relative to the original translation.
+	i := sort.Search(len(s.ranges), func(i int) bool { return s.ranges[i].ar.End > addr })
+	if i < len(s.ranges) {
+		if s.ranges[i].ar.Start <= addr {
+			return false
+		}
+		part.End = min(part.End, fr.Start+uint64(min(ar.End, s.ranges[i].ar.Start)-ar.Start))
+	}
+	if i > 0 {
+		part.Start = max(part.Start, fr.Start+uint64(max(ar.Start, s.ranges[i-1].ar.End)-ar.Start))
+	}
+	start := ar.Start + hostarch.Addr(part.Start-fr.Start)
+	view := layerView{start.MustToRange(part.Length()), part}
+	fd, pos := pf.layerFiles.At(seg.ValuePtr().off + (part.Start - seg.Start()))
+	// Publish the reservation before dropping the loader lock. A demand
+	// for any page in this range must wait for the mapping to finish.
+	s.ranges = slices.Insert(s.ranges, i, view)
+	amfl.viewCount++
+	amfl.everShared.Store(true)
+	s.busy = make(chan struct{})
+	pf.mu.Unlock()
+	err := as.MapCheckpointView(start, layerFile{fd: int(fd)}, memmap.FileRange{pos, pos + part.Length()})
+	pf.mu.Lock()
+	close(s.busy)
+	s.busy = nil
+	if err != nil {
+		amfl.dropViewsLocked(as, i, i+1)
+		return false
+	}
+	f.mapsLayers.Store(true)
+	amfl.stats.views++
+	amfl.stats.viewBytes += part.Length()
+	return true
+}
+
+// overlaps returns the half-open interval of views intersecting ar.
+// Virtual ranges are disjoint and sorted by address.
+func (s *spaceViews) overlaps(ar hostarch.AddrRange) (int, int) {
+	lo := sort.Search(len(s.ranges), func(i int) bool { return s.ranges[i].ar.End > ar.Start })
+	if lo == len(s.ranges) || s.ranges[lo].ar.Start >= ar.End {
+		return lo, lo
+	}
+	hi := sort.Search(len(s.ranges), func(i int) bool { return s.ranges[i].ar.Start >= ar.End })
+	return lo, hi
+}
+
+// SharedUnmapRange expands an invalidation to the boundaries of any
+// overlapping borrowed views. The extra platform mappings can refault.
+// This avoids splitting records, even at the view limit.
+//
+// Preconditions: the caller excludes new faults in as until it has
+// unmapped the result and called ForgetSharedViews.
+func (f *MemoryFile) SharedUnmapRange(as LayerViewSpace, ar hostarch.AddrRange) hostarch.AddrRange {
+	a := f.asyncPageLoad.Load()
+	if a == nil || !a.everShared.Load() {
+		return ar
+	}
+	a.pf.mu.Lock()
+	defer a.pf.mu.Unlock()
+	if s := a.views[as]; s != nil {
+		if lo, hi := s.overlaps(ar); lo < hi {
+			ar.Start = min(ar.Start, s.ranges[lo].ar.Start)
+			ar.End = max(ar.End, s.ranges[hi-1].ar.End)
+		}
+	}
+	return ar
+}
+
+// ForgetSharedViews is called after unmapping the range returned by
+// SharedUnmapRange, or with an empty range before releasing as.
+func (f *MemoryFile) ForgetSharedViews(as LayerViewSpace, ar hostarch.AddrRange) {
+	a := f.asyncPageLoad.Load()
+	if a == nil || !a.everShared.Load() {
+		return
+	}
+	a.pf.mu.Lock()
+	defer a.pf.mu.Unlock()
+	for {
+		s := a.views[as]
+		if s == nil {
+			return
+		}
+		if done := s.busy; done != nil {
+			a.pf.mu.Unlock()
+			<-done
+			a.pf.mu.Lock()
+			continue
+		}
+		lo, hi := 0, len(s.ranges)
+		if ar.Length() != 0 {
+			// SharedUnmapRange expanded ar to contain every overlapping view.
+			lo, hi = s.overlaps(ar)
+		}
+		a.dropViewsLocked(as, lo, hi)
+		return
+	}
+}
+
+// dropViewsLocked removes views [lo, hi) with amfl.pf.mu held.
+func (amfl *asyncMemoryFileLoad) dropViewsLocked(as LayerViewSpace, lo, hi int) {
+	if lo == hi {
+		return
+	}
+	s := amfl.views[as]
+	amfl.viewCount -= hi - lo
+	if hi-lo == len(s.ranges) {
+		delete(amfl.views, as)
+		return
+	}
+	s.ranges = slices.Delete(s.ranges, lo, hi)
+	// Avoid retaining a full registry in every address space that once
+	// reached the limit and still holds a small number of mappings.
+	if cap(s.ranges) > 64 && len(s.ranges) < cap(s.ranges)/4 {
+		s.ranges = slices.Clone(s.ranges)
+	}
+}
+
+// revokeViewsLocked serializes a demand for local backing with overlapping
+// mappings. While the loader lock is dropped no new views are admitted,
+// but unrelated loads and completions continue. Only callers accessing
+// conflicting ranges or releasing the same address space need to wait.
+func (amfl *asyncMemoryFileLoad) revokeViewsLocked(fr memmap.FileRange) bool {
+	amfl.revoking++
+	defer func() { amfl.revoking-- }()
+again:
+	for as, s := range amfl.views {
+		for i, v := range s.ranges {
+			if !v.fr.Overlaps(fr) {
+				continue
+			}
+			if done := s.busy; done != nil {
+				amfl.pf.mu.Unlock()
+				<-done
+				amfl.pf.mu.Lock()
+				goto again
+			}
+			s.busy = make(chan struct{})
+			amfl.pf.mu.Unlock()
+			// Adjacent aliases of the requested data can be revoked with
+			// one platform call and one deletion from the sorted slice.
+			lo, hi := i, i+1
+			run := v.ar
+			for hi < len(s.ranges) && s.ranges[hi].ar.Start == run.End && s.ranges[hi].fr.Overlaps(fr) {
+				run.End = s.ranges[hi].ar.End
+				hi++
+			}
+			ok := as.TryUnmap(run)
+			// If splitting a host mapping needs more space, recover in
+			// the reader that owns it. Coalesce only adjacent borrowed
+			// views and never cross an unrelated mapping.
+			if !ok {
+				whole := run
+				for lo > 0 && s.ranges[lo-1].ar.End == whole.Start {
+					lo--
+					whole.Start = s.ranges[lo].ar.Start
+				}
+				for hi < len(s.ranges) && s.ranges[hi].ar.Start == whole.End {
+					whole.End = s.ranges[hi].ar.End
+					hi++
+				}
+				if whole != run {
+					ok = as.TryUnmap(whole)
+				}
+			}
+			amfl.pf.mu.Lock()
+			close(s.busy)
+			s.busy = nil
+			if !ok {
+				amfl.stats.revokeFailures++
+				return false
+			}
+			amfl.stats.revoked += uint64(hi - lo)
+			amfl.dropViewsLocked(as, lo, hi)
+			goto again
+		}
+	}
+	return true
 }

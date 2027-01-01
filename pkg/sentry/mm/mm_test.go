@@ -1570,6 +1570,53 @@ func (as *layerAddressSpace) Unmap(addr hostarch.Addr, length uint64) {
 
 func (as *layerAddressSpace) Release() {}
 
+type testSharedSource struct{ *SpecialMappable }
+
+func (*testSharedSource) SupportsSharedViews() bool { return true }
+
+type testSharedAS struct {
+	*layerAddressSpace
+	onRevoke  func()
+	failUnmap bool
+}
+
+func (as *testSharedAS) MapCheckpointView(addr hostarch.Addr, file memmap.File, fr memmap.FileRange) error {
+	return as.MapFile(addr, file, fr, hostarch.Read, false)
+}
+
+func (as *testSharedAS) TryUnmap(ar hostarch.AddrRange) bool {
+	if as.failUnmap {
+		return false
+	}
+	if fn := as.onRevoke; fn != nil {
+		as.onRevoke = nil
+		fn()
+	}
+	as.Unmap(ar.Start, uint64(ar.Length()))
+	return true
+}
+
+// refusingSharedAS records the attempted checkpoint view and the local
+// mapping that replaces it.
+type refusingSharedAS struct {
+	*testSharedAS
+	attempt, local hostarch.AddrRange
+}
+
+func (as *refusingSharedAS) MapCheckpointView(addr hostarch.Addr, _ memmap.File, fr memmap.FileRange) error {
+	as.attempt = addr.MustToRange(fr.Length())
+	return linuxerr.ENOMEM
+}
+
+func (as *refusingSharedAS) MapFile(addr hostarch.Addr, file memmap.File, fr memmap.FileRange, _ hostarch.AccessType, _ bool) error {
+	if file != as.mf {
+		return linuxerr.EIO
+	}
+	as.local = addr.MustToRange(fr.Length())
+	_, err := file.DataFD(fr)
+	return err
+}
+
 // TestUnloadedPages tests that application mappings of a checkpoint instead of
 // pages that were not loaded from it are removed when the pages change.
 func TestUnloadedPages(t *testing.T) {
@@ -1589,6 +1636,7 @@ func TestUnloadedPages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Allocate got err %v want nil", err)
 	}
+	defer src.DecRef(fr)
 	if _, err := unix.Pwrite(src.FD(), bytes.Repeat([]byte{1}, int(size)), int64(fr.Start)); err != nil {
 		t.Fatalf("Pwrite got err %v want nil", err)
 	}
@@ -1614,9 +1662,9 @@ func TestUnloadedPages(t *testing.T) {
 		t.Fatalf("async page save got err %v want nil", err)
 	}
 
-	restore := func(t *testing.T) (*MemoryManager, *layerAddressSpace, hostarch.Addr) {
+	restoreFile := func(t *testing.T) *pgalloc.MemoryFile {
 		mf := newTestMemoryFile(t)
-		apfl, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewPagesFileFDReaderDefault(open(), 1), func(error) {}, nil, pgalloc.AsyncPagesFileLoadOpts{OnDemand: true})
+		apfl, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewPagesFileFDReaderDefault(open(), 1), func(error) {}, nil, pgalloc.AsyncPagesFileLoadOpts{OnDemand: true, SharedViews: true})
 		if err != nil {
 			t.Fatalf("StartAsyncPagesFileLoad got err %v want nil", err)
 		}
@@ -1624,6 +1672,111 @@ func TestUnloadedPages(t *testing.T) {
 			t.Fatalf("LoadFrom got err %v want nil", err)
 		}
 		apfl.MemoryFilesDone()
+		files := mf.LayerFiles()
+		t.Cleanup(func() { files.Close() })
+		return mf
+	}
+	shared := func(t *testing.T, mf *pgalloc.MemoryFile, as platform.AddressSpace) (*MemoryManager, []hostarch.Addr) {
+		t.Helper()
+		mm := testMemoryManager(ctx, t)
+		mm.mf = mf
+		mm.as = as
+		t.Cleanup(func() { mm.DecUsers(ctx) })
+		source := &testSharedSource{NewSpecialMappable("shared", mf, fr)}
+		t.Cleanup(func() { source.DecRef(ctx) })
+		addrs := make([]hostarch.Addr, 2)
+		for i := range addrs {
+			addr, err := mm.MMap(ctx, memmap.MMapOpts{
+				Length: size, MappingIdentity: source, Mappable: source,
+				Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			addrs[i] = addr
+		}
+		return mm, addrs
+	}
+	t.Run("SharedViewRefused", func(t *testing.T) {
+		mf := restoreFile(t)
+		as := &refusingSharedAS{testSharedAS: &testSharedAS{layerAddressSpace: &layerAddressSpace{mf: mf}}}
+		mm, addrs := shared(t, mf, as)
+		unit := mf.AsyncLoadUnit()
+		fault := addrs[0] + hostarch.Addr(unit)
+		if err := mm.HandleUserFault(ctx, fault, hostarch.Read, 0); err != nil {
+			t.Fatal(err)
+		}
+		want := (fault &^ hostarch.Addr(unit-1)).MustToRange(unit)
+		if !as.attempt.Contains(fault) || as.attempt.Length() <= hostarch.Addr(unit) || as.local != want {
+			t.Fatalf("attempt %v, fallback %v, want normal load window %v", as.attempt, as.local, want)
+		}
+		if stats := mf.RestoreStats(); stats["views"] != 0 || stats["loaded_bytes"] != unit {
+			t.Fatalf("unexpected fallback stats: %v", stats)
+		}
+	})
+	t.Run("SharedPin", func(t *testing.T) {
+		mf := restoreFile(t)
+		as := &testSharedAS{layerAddressSpace: &layerAddressSpace{mf: mf, layers: make(map[hostarch.Addr]struct{})}}
+		mm, addrs := shared(t, mf, as)
+		mm.faultCooldown.Store(2)
+		for _, addr := range addrs {
+			if err := mm.HandleUserFault(ctx, addr, hostarch.Read, 0); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := as.layers[addr]; !ok {
+				t.Fatal("expected borrowed alias")
+			}
+		}
+		if got := mm.faultCooldown.Load(); got != 0 {
+			t.Fatalf("cooldown after reads=%d", got)
+		}
+		prs, err := mm.Pin(ctx, addrs[0].MustToRange(pageSize), hostarch.ReadWrite, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer Unpin(prs)
+		if len(prs) != 1 {
+			t.Fatalf("pin count=%d", len(prs))
+		}
+		// The last page is outside both temporary read windows.
+		// Its on-demand I/O must complete while the writer waits
+		// for the platform to revoke the first page.
+		if size > 2<<20 {
+			as.onRevoke = func() {
+				done := make(chan error, 1)
+				go func() {
+					_, err := mf.DataFD(memmap.FileRange{Start: fr.End - pageSize, End: fr.End})
+					done <- err
+				}()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Error(err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Error("unrelated I/O blocked")
+				}
+			}
+		}
+		ims, err := prs[0].File.MapInternal(prs[0].FileRange(), hostarch.ReadWrite)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, addr := range addrs {
+			if _, ok := as.layers[addr]; ok {
+				t.Fatal("borrowing across writable pin access")
+			}
+		}
+		if _, err := safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice([]byte{42}))); err != nil {
+			t.Fatal(err)
+		}
+		got := []byte{0}
+		if _, err := mm.CopyIn(ctx, addrs[1], got, usermem.IOOpts{}); err != nil || got[0] != 42 {
+			t.Fatalf("pinned write read back %v, %v", got, err)
+		}
+	})
+	restore := func(t *testing.T) (*MemoryManager, *layerAddressSpace, hostarch.Addr) {
+		mf := restoreFile(t)
 		mm := testMemoryManager(ctx, t)
 		mm.mf = mf // mm has no mappings yet.
 		as := &layerAddressSpace{mf: mf, layers: make(map[hostarch.Addr]struct{})}
@@ -1731,6 +1884,44 @@ func TestUnloadedPages(t *testing.T) {
 			check(t, mm, as, addr, changed, 0)
 		})
 	}
+	blockedView := func(t *testing.T, readBeforeRetry bool) {
+		mm, layers, addr := restore(t)
+		// Simulate a backing file that cannot service a partial huge
+		// page decommit by blocking revocation in a second address space.
+		other := &testSharedAS{
+			layerAddressSpace: &layerAddressSpace{mf: mm.mf, layers: make(map[hostarch.Addr]struct{})},
+			failUnmap:         true,
+		}
+		ar := (addr + 3*pageSizeAddr).MustToRange(pageSize)
+		start := fr.Start + uint64(ar.Start-addr)
+		if !mm.mf.TrySharedView(other, ar, memmap.FileRange{Start: start, End: start + pageSize}, ar.Start) {
+			t.Fatal("missing checkpoint view")
+		}
+		defer mm.mf.ForgetSharedViews(other, hostarch.AddrRange{})
+		if err := mm.Decommit(ar.Start, pageSize); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+			t.Fatalf("Decommit got %v, want ENOMEM", err)
+		}
+		if _, ok := other.layers[ar.Start]; !ok {
+			t.Fatal("blocked view disappeared")
+		}
+		other.failUnmap = false
+		if readBeforeRetry {
+			// Reading also revokes the view. Exercise both orders.
+			check(t, mm, layers, addr, hostarch.AddrRange{}, 0)
+			if _, ok := other.layers[ar.Start]; ok {
+				t.Fatal("view still mapped after reading local data")
+			}
+		}
+		if err := mm.Decommit(ar.Start, pageSize); err != nil {
+			t.Fatalf("retry: %v", err)
+		}
+		if _, ok := other.layers[ar.Start]; ok {
+			t.Fatal("view still mapped after successful decommit")
+		}
+		check(t, mm, layers, addr, ar, 0)
+	}
+	t.Run("Decommit/BlockedView/ReadFirst", func(t *testing.T) { blockedView(t, true) })
+	t.Run("Decommit/BlockedView/RetryFirst", func(t *testing.T) { blockedView(t, false) })
 	t.Run("MappingPressure", func(t *testing.T) {
 		mm, layers, addr := restore(t)
 		as := &pressureAS{AddressSpace: layers, failures: []error{unix.ENOMEM}}
@@ -2078,5 +2269,54 @@ func TestMappingPressureLaterWindow(t *testing.T) {
 	}
 	if len(as.maps) != 3 || as.maps[1].addr <= addr || as.maps[2].addr != addr || as.maps[2].fr.Length() != pageSize {
 		t.Fatalf("got %+v, want two windows followed by a retry of the first page", as.maps)
+	}
+}
+
+func TestSharedWriteStream(t *testing.T) {
+	const u = hostarch.Addr(128 << 10)
+	w := hostarch.AddrRange{0, 30 * u}
+	for _, reverse := range []bool{false, true} {
+		var s sharedWriteStream
+		for _, want := range []struct{ i, end hostarch.Addr }{{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 6}, {6, 9}, {9, 13}, {13, 19}, {19, 27}, {27, 30}, {1, 0}} {
+			start := want.i * u
+			batch := hostarch.AddrRange{}
+			if want.end != 0 {
+				batch = hostarch.AddrRange{start, want.end * u}
+			}
+			if reverse {
+				start = w.End - start - pageSizeAddr
+				if batch.Length() != 0 {
+					batch = hostarch.AddrRange{w.End - batch.End, w.End - batch.Start}
+				}
+			}
+			page := start.MustToRange(pageSize)
+			if got := s.next(page, w, u); got != batch {
+				t.Errorf("reverse %t, page %v: got %v, want %v", reverse, page, got, batch)
+			}
+		}
+	}
+	t.Run("both edges", func(t *testing.T) {
+		var s sharedWriteStream
+		for _, i := range []hostarch.Addr{8, 9, 10, 11, 12, 14, 17, 21} {
+			s.next((i * u).MustToRange(pageSize), w, u)
+		}
+		// The forward run covered [8u, 27u). A write just below
+		// its other edge also continues this span, up to the cap.
+		page := (8*u - pageSizeAddr).MustToRange(pageSize)
+		if got, want := s.next(page, w, u), (hostarch.AddrRange{0, 8 * u}); got != want {
+			t.Errorf("opposite edge: got %v, want %v", got, want)
+		}
+	})
+	var s sharedWriteStream
+	for i := hostarch.Addr(0); i < 16; i += 2 {
+		if got := s.next((i * u).MustToRange(pageSize), w, u); got.Length() != 0 {
+			t.Fatalf("batched sparse write at %d: %v", i, got)
+		}
+	}
+	for i := hostarch.Addr(0); i < 4; i++ {
+		s.next((i * u).MustToRange(pageSize), w, u)
+	}
+	if got := s.next((4 * u).MustToRange(pageSize), hostarch.AddrRange{4 * u, w.End}, u); got.Length() != 0 {
+		t.Fatalf("carried prediction into another range: %v", got)
 	}
 }

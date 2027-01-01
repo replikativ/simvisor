@@ -53,6 +53,21 @@ func (cm *containerManager) getUsageFromCgroups(file controlapi.CgroupControlFil
 	return strconv.ParseUint(val, 10, 64)
 }
 
+// restoreStats reports counters only for the restored sandbox root.
+// Restore replaces the kernel and sandbox ID before starting tasks.
+//
+// +checklocksexclude:l.mu
+func (l *Loader) restoreStats(cid string) map[string]uint64 {
+	l.mu.Lock()
+	if (l.state != restoringStarted && l.state != restored) || l.sandboxID != cid {
+		l.mu.Unlock()
+		return nil
+	}
+	mf := l.k.MemoryFile()
+	l.mu.Unlock()
+	return mf.RestoreStats()
+}
+
 // Event gets the events from the container.
 func (cm *containerManager) Event(cid *string, out *sentryapi.EventOut) error {
 	*out = sentryapi.EventOut{
@@ -68,6 +83,7 @@ func (cm *containerManager) Event(cid *string, out *sentryapi.EventOut) error {
 		return err
 	}
 	out.Event.Data.Pids.Current = uint64(pids)
+	out.Event.Data.Restore = cm.l.restoreStats(*cid)
 
 	networkStats, err := cm.l.networkStats()
 	if err != nil {

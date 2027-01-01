@@ -255,6 +255,20 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 		return linuxerr.EPERM
 	}
 
+	// Truncate must zero the tail of a retained partial page. Establish
+	// local backing before publishing the size, while a failure to revoke
+	// an existing checkpoint view can still be reported to the caller.
+	if mf := rf.inode.fs.mf; mf.SharedViewsEnabled() && mf.TracksChanges() && rf.SupportsSharedViews() && !hostarch.IsPageAligned(newSize) {
+		if seg := rf.data.FindSegment(newSize); seg.Ok() {
+			start := hostarch.PageRoundDown(newSize)
+			page := seg.FileRangeOf(memmap.MappableRange{start, start + uint64(hostarch.PageSize)})
+			if err := mf.AwaitLoad(page); err != nil {
+				rf.dataMu.Unlock()
+				return err
+			}
+		}
+	}
+
 	rf.size.Store(newSize)
 	rf.dataMu.Unlock()
 
@@ -1064,9 +1078,9 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 		}
 	}
 exitLoop:
-	// If the write ends beyond the file's previous size, it causes the
-	// file to grow.
-	if rw.off > rw.file.size.RacyLoad() {
+	// The starting offset may already be past EOF. A failure before the
+	// first byte (e.g. revoking a checkpoint view) must not grow the file.
+	if done != 0 && rw.off > rw.file.size.RacyLoad() {
 		rw.file.size.Store(rw.off)
 	}
 
@@ -1192,4 +1206,11 @@ func IsMemfdDentry(d *vfs.Dentry) bool {
 		return false
 	}
 	return rf.memfd
+}
+
+// SupportsSharedViews reports whether the contents can use revocable
+// checkpoint views. Only use regular in-memory tmpfs files, whose
+// operations use MemoryFile.DataFD or MapInternal to access resident data.
+func (rf *regularFile) SupportsSharedViews() bool {
+	return !rf.inode.fs.mf.IsDiskBacked()
 }

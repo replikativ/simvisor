@@ -26,6 +26,7 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -810,7 +811,9 @@ func TestIncrementalSave(t *testing.T) {
 				}
 			}
 			i := uint64(rng.Intn(numPages))
-			f.Decommit(memmap.FileRange{fr.Start + i*pageSize, fr.Start + (i+1)*pageSize})
+			if err := f.Decommit(memmap.FileRange{fr.Start + i*pageSize, fr.Start + (i+1)*pageSize}); err != nil {
+				t.Fatal(err)
+			}
 			want[i] = 0
 			name := fmt.Sprintf("%d-%d", gen, sibling)
 			next, nextContents = save(t, f, name), want
@@ -902,6 +905,13 @@ func TestOnDemandLoadCompletes(t *testing.T) {
 			}
 			if dst.IsAsyncLoading() {
 				t.Error("MemoryFile is still loading")
+			}
+			var loaded, waits uint64
+			if loadFirst {
+				loaded, waits = uint64(hostarch.PageSize), 1
+			}
+			if got := dst.RestoreStats(); got == nil || got["loaded_bytes"] != loaded || got["waits"] != waits {
+				t.Errorf("retired counters = %v, want %d loaded bytes and %d waits", got, loaded, waits)
 			}
 		})
 	}
@@ -1003,7 +1013,9 @@ func TestSaveRebase(t *testing.T) {
 			i := uint64(rng.Intn(numPages))
 			pfr := memmap.FileRange{fr.Start + i*pageSize, fr.Start + (i+1)*pageSize}
 			if n%5 == 0 {
-				f.Decommit(pfr)
+				if err := f.Decommit(pfr); err != nil {
+					t.Fatal(err)
+				}
 				want[i] = 0
 				continue
 			}
@@ -1079,4 +1091,398 @@ func dupTestFD(t *testing.T, file *os.File) int {
 		t.Fatalf("Dup: %v", err)
 	}
 	return fd
+}
+
+type testViewSpace struct {
+	mapped, unmapped   []hostarch.AddrRange
+	failMap, failUnmap bool
+}
+
+func (s *testViewSpace) MapCheckpointView(a hostarch.Addr, _ memmap.File, fr memmap.FileRange) error {
+	if s.failMap {
+		return linuxerr.ENOMEM
+	}
+	s.mapped = append(s.mapped, a.MustToRange(fr.Length()))
+	return nil
+}
+
+func (s *testViewSpace) TryUnmap(ar hostarch.AddrRange) bool {
+	if s.failUnmap {
+		return false
+	}
+	s.unmapped = append(s.unmapped, ar)
+	return true
+}
+
+func TestSharedView(t *testing.T) {
+	var f MemoryFile
+	if got := f.RestoreStats(); got != nil {
+		t.Fatalf("stats without restore = %v", got)
+	}
+	ps := uint64(hostarch.PageSize)
+	fr := memmap.FileRange{Start: 0, End: 4 * ps}
+	ar := hostarch.Addr(16 * ps).MustToRange(fr.Length())
+	var files *stateio.LayerFiles
+	pf := &AsyncPagesFileLoad{onDemand: true, sharedViews: true, layerFiles: files.With(-1)}
+	amfl := &asyncMemoryFileLoad{f: &f, pf: pf}
+	pf.mu.Lock()
+	amfl.unloaded.InsertRange(fr, aplUnloadedInfo{})
+	pf.mu.Unlock()
+	f.asyncPageLoad.Store(amfl)
+	a, b := &testViewSpace{failMap: true}, &testViewSpace{}
+	if f.TrySharedView(a, ar, fr, ar.Start) {
+		t.Fatal("mapping error treated as success")
+	}
+	a.failMap = false
+	if !f.TrySharedView(a, ar, fr, ar.Start) || !f.TrySharedView(b, ar, fr, ar.Start) {
+		t.Fatal("unable to establish both aliases")
+	}
+	if f.TrySharedView(a, ar, fr, ar.Start) {
+		t.Fatal("duplicate registration")
+	}
+	// Unmapping the middle drops the entire temporary view. Both
+	// surviving ranges may fault back through the original PMA.
+	hole := (ar.Start + hostarch.Addr(ps)).MustToRange(ps)
+	whole := f.SharedUnmapRange(a, hole)
+	if whole != ar {
+		t.Fatalf("expanded unmap = %v, want %v", whole, ar)
+	}
+	f.ForgetSharedViews(a, whole)
+	first := memmap.FileRange{Start: 0, End: ps}
+	b.failUnmap = true
+	if _, err := f.DataFD(first); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("DataFD on failed revoke: %v", err)
+	}
+	if _, err := f.MapInternal(first, hostarch.Write); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("MapInternal on failed revoke: %v", err)
+	}
+	if got := f.RestoreStats(); got["views"] != 2 || got["view_bytes"] != 2*fr.Length() || got["revoked_views"] != 0 || got["revocation_failures"] != 2 {
+		t.Fatalf("stats after unmap and failed revocations = %v", got)
+	}
+	b.failUnmap = false
+	pf.mu.Lock()
+	defer pf.mu.Unlock()
+	if len(amfl.unloaded.FirstSegment().ValuePtr().waiters) != 0 {
+		t.Fatal("queued a load after failed revoke")
+	}
+	if !amfl.revokeViewsLocked(first) || len(b.unmapped) != 1 || b.unmapped[0] != ar || len(a.unmapped) != 0 || amfl.viewCount != 0 {
+		t.Fatalf("first page invalidation a=%v b=%v", a.unmapped, b.unmapped)
+	}
+	if amfl.stats.revoked != 1 {
+		t.Errorf("revoked %d views, want 1", amfl.stats.revoked)
+	}
+}
+
+func TestSharedViewLifecycle(t *testing.T) {
+	var f MemoryFile
+	var files *stateio.LayerFiles
+	pf := &AsyncPagesFileLoad{onDemand: true, sharedViews: true, layerFiles: files.With(-1)}
+	amfl := &asyncMemoryFileLoad{f: &f, pf: pf}
+	f.asyncPageLoad.Store(amfl)
+	fr := memmap.FileRange{Start: 0, End: uint64(hostarch.PageSize)}
+	ar := hostarch.Addr(0).MustToRange(fr.Length())
+	as := &testViewSpace{}
+	install := func() bool { return f.TrySharedView(as, ar, fr, ar.Start) }
+	if install() {
+		t.Fatal("mapped a resident page")
+	}
+	pf.mu.Lock()
+	amfl.unloaded.InsertRange(fr, aplUnloadedInfo{waiters: []*aplWaiter{{}}})
+	pf.mu.Unlock()
+	if install() {
+		t.Fatal("mapped a queued page")
+	}
+	pf.mu.Lock()
+	ul := amfl.unloaded.FirstSegment().ValuePtr()
+	ul.waiters = nil
+	ul.started = true
+	pf.mu.Unlock()
+	if install() {
+		t.Fatal("mapped an in-flight page")
+	}
+	pf.mu.Lock()
+	ul.started = false
+	pf.mu.Unlock()
+	if !install() {
+		t.Fatal("failed to map an unloaded page")
+	}
+	f.ForgetSharedViews(as, hostarch.AddrRange{})
+	pf.mu.Lock()
+	defer pf.mu.Unlock()
+	if !amfl.revokeViewsLocked(fr) || len(as.unmapped) != 0 {
+		t.Fatal("unmapped a released address space")
+	}
+}
+
+func viewFixture() (*MemoryFile, *asyncMemoryFileLoad, memmap.FileRange) {
+	var f MemoryFile
+	var files *stateio.LayerFiles
+	pf := &AsyncPagesFileLoad{onDemand: true, sharedViews: true, layerFiles: files.With(-1)}
+	a := &asyncMemoryFileLoad{f: &f, pf: pf}
+	fr := memmap.FileRange{Start: 0, End: 4 * uint64(hostarch.PageSize)}
+	pf.mu.Lock()
+	a.unloaded.InsertRange(fr, aplUnloadedInfo{})
+	pf.mu.Unlock()
+	f.asyncPageLoad.Store(a)
+	return &f, a, fr
+}
+
+func TestSharedViewLimit(t *testing.T) {
+	f, a, fr := viewFixture()
+	as := &testViewSpace{}
+	for i := 0; i < maxSharedViews; i++ {
+		ar := hostarch.Addr(uint64(i) * fr.Length()).MustToRange(fr.Length())
+		if !f.TrySharedView(as, ar, fr, ar.Start) {
+			t.Fatalf("view %d rejected", i)
+		}
+	}
+	next := hostarch.Addr(maxSharedViews * fr.Length()).MustToRange(fr.Length())
+	if f.TrySharedView(as, next, fr, next.Start) {
+		t.Fatal("accepted view past limit")
+	}
+	for i := 0; i < 32; i++ {
+		old := as.mapped[i]
+		hole := (old.Start + hostarch.Addr(hostarch.PageSize)).MustToRange(uint64(hostarch.PageSize))
+		if got := f.SharedUnmapRange(as, hole); got != old {
+			t.Fatalf("unmap=%v want %v", got, old)
+		}
+		f.ForgetSharedViews(as, old)
+		if !f.TrySharedView(as, old, fr, old.Start) {
+			t.Fatal("capacity was not returned")
+		}
+	}
+	if a.viewCount != maxSharedViews || len(a.views[as].ranges) != maxSharedViews {
+		t.Fatal("fragmentation changed capacity")
+	}
+}
+
+type pressureViewSpace struct {
+	testViewSpace
+	want hostarch.AddrRange
+}
+
+func (s *pressureViewSpace) TryUnmap(ar hostarch.AddrRange) bool {
+	s.unmapped = append(s.unmapped, ar)
+	return ar == s.want
+}
+
+func TestReaderPressure(t *testing.T) {
+	f, a, fr := viewFixture()
+	as := &pressureViewSpace{want: hostarch.Addr(0).MustToRange(fr.Length())}
+	ps := uint64(hostarch.PageSize)
+	for i := uint64(0); i < 4; i++ {
+		ar := hostarch.Addr(i * ps).MustToRange(ps)
+		if !f.TrySharedView(as, ar, memmap.FileRange{Start: i * ps, End: (i + 1) * ps}, ar.Start) {
+			t.Fatal("map failed")
+		}
+	}
+	a.pf.mu.Lock()
+	defer a.pf.mu.Unlock()
+	if !a.revokeViewsLocked(memmap.FileRange{Start: ps, End: ps * 2}) || a.viewCount != 0 || len(as.unmapped) != 2 || as.unmapped[1] != as.want {
+		t.Fatalf("pressure recovery in alias: %v", as.unmapped)
+	}
+}
+
+type stalledViewSpace struct {
+	testViewSpace
+	mapping, mappedOK, unmapping, unmappedOK chan struct{}
+}
+
+func (s *stalledViewSpace) MapCheckpointView(hostarch.Addr, memmap.File, memmap.FileRange) error {
+	close(s.mapping)
+	<-s.mappedOK
+	return nil
+}
+func (s *stalledViewSpace) TryUnmap(hostarch.AddrRange) bool {
+	close(s.unmapping)
+	<-s.unmappedOK
+	return true
+}
+
+// A delayed platform must not monopolize the loader. The writer must
+// wait for publication, and release must wait for a pending revocation.
+func TestSharedViewHandoff(t *testing.T) {
+	synctest.Test(t, testSharedViewHandoff)
+}
+
+func testSharedViewHandoff(t *testing.T) {
+	f, a, fr := viewFixture()
+	s := &stalledViewSpace{mapping: make(chan struct{}), mappedOK: make(chan struct{}), unmapping: make(chan struct{}), unmappedOK: make(chan struct{})}
+	wait := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out")
+		}
+	}
+	probe := func() {
+		done := make(chan struct{})
+		go func() {
+			if err := a.awaitLoad(memmap.FileRange{Start: fr.End, End: 2 * fr.End}); err != nil {
+				t.Errorf("resident demand: %v", err)
+			}
+			close(done)
+		}()
+		wait(done)
+	}
+	mapped := make(chan struct{})
+	go func() {
+		if !f.TrySharedView(s, hostarch.Addr(0).MustToRange(fr.Length()), fr, 0) {
+			t.Error("failed to map")
+		}
+		close(mapped)
+	}()
+	wait(s.mapping)
+	probe()
+	revoked := make(chan struct{})
+	go func() {
+		a.pf.mu.Lock()
+		if !a.revokeViewsLocked(fr) {
+			t.Error("failed to revoke")
+		}
+		a.pf.mu.Unlock()
+		close(revoked)
+	}()
+	synctest.Wait()
+	probe()
+	select {
+	case <-s.unmapping:
+		t.Fatal("premature unmap")
+	default:
+	}
+	close(s.mappedOK)
+	wait(mapped)
+	wait(s.unmapping)
+	released := make(chan struct{})
+	go func() { f.ForgetSharedViews(s, hostarch.AddrRange{}); close(released) }()
+	// Wait until release has either returned or blocked on the platform
+	// reservation. A concurrent probe alone does not establish this.
+	synctest.Wait()
+	probe()
+	select {
+	case <-released:
+		t.Fatal("released during unmap")
+	default:
+	}
+	close(s.unmappedOK)
+	wait(revoked)
+	wait(released)
+}
+
+// A loader that terminates during an unlocked platform operation cannot
+// accept a new waiter, even if the unmap succeeds.
+func TestSharedViewLoaderFailure(t *testing.T) {
+	f, a, fr := viewFixture()
+	// Keep fr unloaded so an access above it must consult the loader.
+	resident := memmap.FileRange{Start: fr.End, End: 2 * fr.End}
+	if err := f.AwaitLoad(resident); err != nil {
+		t.Fatalf("resident range before unrelated load failure: %v", err)
+	}
+	s := &stalledViewSpace{mapping: make(chan struct{}), mappedOK: make(chan struct{}), unmapping: make(chan struct{}), unmappedOK: make(chan struct{})}
+	close(s.mappedOK)
+	if !f.TrySharedView(s, hostarch.Addr(0).MustToRange(fr.Length()), fr, 0) {
+		t.Fatal("map failed")
+	}
+	done := make(chan error, 1)
+	go func() { _, err := f.DataFD(fr); done <- err }()
+	select {
+	case <-s.unmapping:
+	case <-time.After(5 * time.Second):
+		t.Fatal("unmap not started")
+	}
+	a.pf.mu.Lock()
+	a.pf.errVal.Store(linuxerr.EIO)
+	a.pf.mu.Unlock()
+	close(s.unmappedOK)
+	select {
+	case err := <-done:
+		if !linuxerr.Equals(linuxerr.EIO, err) {
+			t.Fatalf("load error=%v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued after failure")
+	}
+	// The error is already published here. A later access to an
+	// already resident page (e.g. zeroing a preloaded partial page
+	// during truncate) must still succeed.
+	if err := f.AwaitLoad(resident); err != nil {
+		t.Fatalf("resident range after unrelated load failure: %v", err)
+	}
+}
+
+func TestDecommitBlockedView(t *testing.T) {
+	f, a, fr := viewFixture()
+	as := &testViewSpace{failUnmap: true}
+	if !f.TrySharedView(as, hostarch.Addr(0).MustToRange(fr.Length()), fr, 0) {
+		t.Fatal("map failed")
+	}
+	if err := f.Decommit(fr); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("Decommit: got %v, want ENOMEM", err)
+	}
+	a.pf.mu.Lock()
+	defer a.pf.mu.Unlock()
+	if a.viewCount != 1 || a.unloaded.SpanRange(fr) != fr.Length() {
+		t.Fatal("failed decommit lost the view or its backing")
+	}
+}
+
+func TestSharedViewsDisabled(t *testing.T) {
+	f, a, fr := viewFixture()
+	a.pf.sharedViews = false
+	if f.SharedViewsEnabled() || f.TrySharedView(&testViewSpace{}, hostarch.Addr(0).MustToRange(fr.Length()), fr, 0) {
+		t.Fatal("view available with feature disabled")
+	}
+}
+
+func TestSharedViewSpans(t *testing.T) {
+	f, a, fr := viewFixture()
+	as := &testViewSpace{}
+	ps := uint64(hostarch.PageSize)
+	// Leave a gap at page 3. Page 1 maps unrelated data.
+	for _, i := range []uint64{5, 2, 4, 1, 0, 6} {
+		ar := hostarch.Addr(i * ps).MustToRange(ps)
+		off := uint64(0)
+		if i == 1 {
+			off = ps
+		}
+		if !f.TrySharedView(as, ar, memmap.FileRange{Start: off, End: off + ps}, ar.Start) {
+			t.Fatal("map failed")
+		}
+	}
+	gap := hostarch.Addr(3 * ps).MustToRange(ps)
+	if got := f.SharedUnmapRange(as, gap); got != gap {
+		t.Fatalf("expanded gap: %v", got)
+	}
+	f.ForgetSharedViews(as, gap)
+	f.ForgetSharedViews(as, hostarch.Addr(6*ps).MustToRange(ps))
+	a.pf.mu.Lock()
+	defer a.pf.mu.Unlock()
+	if !a.revokeViewsLocked(memmap.FileRange{Start: fr.Start, End: ps}) {
+		t.Fatal("revoke failed")
+	}
+	want := []hostarch.AddrRange{hostarch.Addr(0).MustToRange(ps), hostarch.Addr(2 * ps).MustToRange(ps), hostarch.Addr(4 * ps).MustToRange(2 * ps)}
+	if !slices.Equal(as.unmapped, want) || a.viewCount != 1 || a.views[as].ranges[0].ar.Start != hostarch.Addr(ps) {
+		t.Fatalf("unmapped %v, want %v with only page 1 retained", as.unmapped, want)
+	}
+}
+
+func TestSharedViewGrowingTranslation(t *testing.T) {
+	f, a, fr := viewFixture()
+	as := &testViewSpace{}
+	ps := uint64(hostarch.PageSize)
+	base := hostarch.Addr(12 * ps)
+	for _, i := range []uint64{0, 3} {
+		start := base + hostarch.Addr(i*ps)
+		if !f.TrySharedView(as, start.MustToRange(ps), memmap.FileRange{Start: i * ps, End: (i + 1) * ps}, start) {
+			t.Fatal("map failed")
+		}
+	}
+	if !f.TrySharedView(as, base.MustToRange(fr.Length()), fr, base+hostarch.Addr(ps)) {
+		t.Fatal("expanded mapping rejected")
+	}
+	want := layerView{ar: (base + hostarch.Addr(ps)).MustToRange(2 * ps), fr: memmap.FileRange{Start: ps, End: 3 * ps}}
+	if got := a.views[as].ranges[1]; got != want || as.mapped[2] != want.ar {
+		t.Fatalf("gap view %+v want %+v", got, want)
+	}
 }

@@ -64,18 +64,23 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	// Ensure that we have a usable pma.
 	mm.activeMu.Lock()
 	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */)
-	mm.mappingMu.RUnlock()
 	if err != nil {
+		mm.mappingMu.RUnlock()
 		mm.activeMu.Unlock()
 		return err
 	}
-
-	// Downgrade to a read-lock on activeMu since we don't need to mutate pmas
-	// anymore.
+	var plan sharedFaultPlan
+	if !vseg.ValuePtr().private && mm.mf.SharedViewsEnabled() {
+		plan = mm.planSharedFaultLocked(vseg, pseg, ar, at)
+	}
+	mm.mappingMu.RUnlock()
 	mm.activeMu.DowngradeLock()
 
-	// Map the faulted page into the active AddressSpace.
-	err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
+	if plan.window.Length() == 0 {
+		err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
+	} else {
+		err = mm.mapSharedFaultLocked(ctx, pseg, ar, plan)
+	}
 	cooldown := mm.faultCooldown.Load()
 	if err != nil && linuxerr.Equals(linuxerr.ENOMEM, err) {
 		err = mm.retryFaultLocked(ctx, pseg, ar, err)
@@ -1284,7 +1289,9 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 						// psegAR.Start is not hugepage-aligned.
 						if psegAR.End <= firstHugeEnd {
 							// All of psegAR falls within a single huge page.
-							mm.mf.Decommit(pseg.fileRangeOf(psegAR))
+							if err := mm.mf.Decommit(pseg.fileRangeOf(psegAR)); err != nil {
+								return err
+							}
 							pseg = pseg.NextSegment()
 							continue
 						}
@@ -1295,11 +1302,15 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 							// would make two separate calls to
 							// MemoryFile.Decommit() for the first and last
 							// huge pages respectively.
-							mm.mf.Decommit(pseg.fileRangeOf(psegAR))
+							if err := mm.mf.Decommit(pseg.fileRangeOf(psegAR)); err != nil {
+								return err
+							}
 							pseg = pseg.NextSegment()
 							continue
 						}
-						mm.mf.Decommit(pseg.fileRangeOf(hostarch.AddrRange{psegAR.Start, firstHugeEnd}))
+						if err := mm.mf.Decommit(pseg.fileRangeOf(hostarch.AddrRange{psegAR.Start, firstHugeEnd})); err != nil {
+							return err
+						}
 						psegAR.Start = firstHugeEnd
 					}
 					// Drop whole huge pages between psegAR.Start (which after the above
@@ -1321,7 +1332,9 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 					}
 					if lastWholeHugeEnd != psegAR.End {
 						// psegAR.End is not hugepage-aligned.
-						mm.mf.Decommit(pseg.fileRangeOf(hostarch.AddrRange{lastWholeHugeEnd, psegAR.End}))
+						if err := mm.mf.Decommit(pseg.fileRangeOf(hostarch.AddrRange{lastWholeHugeEnd, psegAR.End})); err != nil {
+							return err
+						}
 						pseg = pseg.NextSegment()
 					}
 					continue

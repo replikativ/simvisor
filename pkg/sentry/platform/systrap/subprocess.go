@@ -1429,3 +1429,9 @@ func (s *subprocess) activateContext(c *platformContext) error {
 	}
 	return nil
 }
+
+// MapCheckpointView maps a read-only checkpoint file. Its DataFD is
+// already available and never needs to enter the page loader.
+func (s *subprocess) MapCheckpointView(addr hostarch.Addr, f memmap.File, fr memmap.FileRange) error {
+	return s.MapFile(addr, f, fr, hostarch.Read, false)
+}

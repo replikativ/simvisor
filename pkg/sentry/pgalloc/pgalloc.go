@@ -208,6 +208,10 @@ type MemoryFile struct {
 	// failed async page loading.
 	asyncPageLoad atomic.Pointer[asyncMemoryFileLoad]
 
+	// Preserve counters after on-demand loading finishes without holding
+	// the loader or its checkpoint files open.
+	finalRestore atomic.Pointer[restoreStats]
+
 	// layer is the checkpoint that incremental checkpoints refer to, or nil if
 	// there is none. layer is protected by mu, and immutable.
 	layer *checkpointLayer `state:"nosave"`
@@ -1146,21 +1150,21 @@ func tryPopulate(b safemem.Block) bool {
 }
 
 // Decommit uncommits the given pages, causing them to become zeroed.
+// If local backing cannot be established, it returns the load error
+// without zeroing the range or changing its commitment accounting.
 //
 // Preconditions:
 //   - fr.Start and fr.End must be page-aligned.
 //   - fr.Length() > 0.
 //   - At least one reference must be held on all pages in fr.
-func (f *MemoryFile) Decommit(fr memmap.FileRange) {
+func (f *MemoryFile) Decommit(fr memmap.FileRange) error {
 	if !fr.WellFormed() || fr.Length() == 0 || !hostarch.IsPageAligned(fr.Start) || !hostarch.IsPageAligned(fr.End) {
 		panic(fmt.Sprintf("invalid range: %v", fr))
 	}
 
 	// A load that finishes later would undo the decommitment.
-	if amfl := f.asyncPageLoad.Load(); amfl != nil {
-		if err := amfl.awaitLoad(fr); err != nil {
-			log.Warningf("Loading %v before decommitting it failed: %v", fr, err)
-		}
+	if err := f.AwaitLoad(fr); err != nil {
+		return err
 	}
 	f.decommitOrManuallyZero(fr)
 
@@ -1182,6 +1186,7 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
 		ma.commitSeq = f.commitSeq
 		return true
 	})
+	return nil
 }
 
 func (f *MemoryFile) commitFile(fr memmap.FileRange) error {
@@ -1681,10 +1686,8 @@ func (f *MemoryFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (s
 		return safemem.BlockSeq{}, linuxerr.EACCES
 	}
 
-	if amfl := f.asyncPageLoad.Load(); amfl != nil {
-		if err := amfl.awaitLoad(fr); err != nil {
-			return safemem.BlockSeq{}, err
-		}
+	if err := f.AwaitLoad(fr); err != nil {
+		return safemem.BlockSeq{}, err
 	}
 
 	chunks := ((fr.End + chunkMask) / chunkSize) - (fr.Start / chunkSize)
@@ -2064,10 +2067,8 @@ func (f *MemoryFile) File() *os.File {
 
 // DataFD implements memmap.File.DataFD.
 func (f *MemoryFile) DataFD(fr memmap.FileRange) (int, error) {
-	if amfl := f.asyncPageLoad.Load(); amfl != nil {
-		if err := amfl.awaitLoad(fr); err != nil {
-			return -1, err
-		}
+	if err := f.AwaitLoad(fr); err != nil {
+		return -1, err
 	}
 	return f.FD(), nil
 }
