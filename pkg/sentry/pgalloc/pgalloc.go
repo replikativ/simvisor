@@ -1161,10 +1161,8 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
 	}
 
 	// A load that finishes later would undo the decommitment.
-	if amfl := f.asyncPageLoad.Load(); amfl != nil {
-		if err := amfl.awaitLoad(fr); err != nil {
-			log.Warningf("Loading %v before decommitting it failed: %v", fr, err)
-		}
+	if err := f.AwaitLoad(fr); err != nil {
+		log.Warningf("Loading %v before decommitting it failed: %v", fr, err)
 	}
 	f.decommitOrManuallyZero(fr)
 
@@ -1685,10 +1683,8 @@ func (f *MemoryFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (s
 		return safemem.BlockSeq{}, linuxerr.EACCES
 	}
 
-	if amfl := f.asyncPageLoad.Load(); amfl != nil {
-		if err := amfl.awaitLoad(fr); err != nil {
-			return safemem.BlockSeq{}, err
-		}
+	if err := f.AwaitLoad(fr); err != nil {
+		return safemem.BlockSeq{}, err
 	}
 
 	chunks := ((fr.End + chunkMask) / chunkSize) - (fr.Start / chunkSize)
@@ -2068,10 +2064,8 @@ func (f *MemoryFile) File() *os.File {
 
 // DataFD implements memmap.File.DataFD.
 func (f *MemoryFile) DataFD(fr memmap.FileRange) (int, error) {
-	if amfl := f.asyncPageLoad.Load(); amfl != nil {
-		if err := amfl.awaitLoad(fr); err != nil {
-			return -1, err
-		}
+	if err := f.AwaitLoad(fr); err != nil {
+		return -1, err
 	}
 	return f.FD(), nil
 }

@@ -341,7 +341,8 @@ func (f *MemoryFile) SharedViewsEnabled() bool {
 //
 // Preconditions:
 //   - ar maps fr, includes addr, and is readable. All pages are referenced.
-//   - Every consumer of the local backing must call awaitLoad before use.
+//   - Every consumer of local backing must call AwaitLoad before use,
+//     directly or through DataFD or MapInternal.
 //   - The caller must forget views on unmap and before address space reuse.
 func (f *MemoryFile) TrySharedView(as LayerViewSpace, ar hostarch.AddrRange, fr memmap.FileRange, addr hostarch.Addr) bool {
 	amfl := f.asyncPageLoad.Load()

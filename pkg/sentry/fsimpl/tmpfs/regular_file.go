@@ -262,7 +262,7 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 		if seg := rf.data.FindSegment(newSize); seg.Ok() {
 			start := hostarch.PageRoundDown(newSize)
 			page := seg.FileRangeOf(memmap.MappableRange{start, start + uint64(hostarch.PageSize)})
-			if _, err := mf.DataFD(page); err != nil {
+			if err := mf.AwaitLoad(page); err != nil {
 				rf.dataMu.Unlock()
 				return err
 			}
