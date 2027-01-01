@@ -1570,6 +1570,29 @@ func (as *layerAddressSpace) Unmap(addr hostarch.Addr, length uint64) {
 
 func (as *layerAddressSpace) Release() {}
 
+func TestCheckpointCopyRange(t *testing.T) {
+	const batch = 256 << 10
+	r := func(start, end hostarch.Addr) hostarch.AddrRange {
+		return hostarch.AddrRange{start, end}
+	}
+	huge := hostarch.Addr(hostarch.HugePageSize)
+	for _, tc := range []struct {
+		name               string
+		available, request hostarch.AddrRange
+		want               hostarch.AddrRange
+	}{
+		{"First", r(0, huge), r(0, pageSizeAddr), r(0, max(16<<10, pageSizeAddr))},
+		{"Scattered", r(pageSizeAddr, huge), r(batch, batch+pageSizeAddr), r(batch, 2*batch)},
+		{"Forward", r(batch, huge), r(batch, batch+pageSizeAddr), r(batch, 1<<20)},
+		{"Backward", r(0, huge-batch), r(huge-batch-pageSizeAddr, huge-batch), r(huge-1<<20, huge-batch)},
+		{"Clipped", r(pageSizeAddr, 2*pageSizeAddr), r(0, huge), r(pageSizeAddr, 2*pageSizeAddr)},
+	} {
+		if got := checkpointCopyRange(tc.available, tc.request); got != tc.want {
+			t.Errorf("%s: checkpointCopyRange(%v, %v) = %v, want %v", tc.name, tc.available, tc.request, got, tc.want)
+		}
+	}
+}
+
 // TestUnloadedPages tests that application mappings of a checkpoint instead of
 // pages that were not loaded from it are removed when the pages change.
 func TestUnloadedPages(t *testing.T) {
@@ -1694,6 +1717,53 @@ func TestUnloadedPages(t *testing.T) {
 		}
 		checkPMAPerms(t, mm)
 	}
+
+	t.Run("SharedResident", func(t *testing.T) {
+		mm, as, addr := restore(t)
+		if err := mm.MProtect(addr, size, hostarch.ReadWrite, false); err != nil {
+			t.Fatalf("MProtect: %v", err)
+		}
+		if _, err := mm.CopyIn(ctx, addr, make([]byte, size), usermem.IOOpts{}); err != nil {
+			t.Fatalf("CopyIn: %v", err)
+		}
+		// Keep the original pages shared as they would be after fork.
+		mm.mf.IncRef(fr, 0)
+		defer mm.mf.DecRef(fr)
+		write := func(start, end hostarch.Addr) {
+			t.Helper()
+			data := bytes.Repeat([]byte{2}, int(end-start))
+			if n, err := mm.CopyOut(ctx, start, data, usermem.IOOpts{}); err != nil || n != len(data) {
+				t.Fatalf("CopyOut: got (%d, %v), want (%d, nil)", n, err, len(data))
+			}
+		}
+		write(addr, addr+pageSizeAddr)
+		check(t, mm, as, addr, addr.MustToRange(pageSize), 2)
+		if !mm.mf.HasUniqueRef(memmap.FileRange{fr.Start, fr.Start + pageSize}) {
+			t.Error("the copied page still has a reference to its original backing")
+		}
+		last := memmap.FileRange{fr.Start + uint64(huge) - pageSize, fr.Start + uint64(huge)}
+		if mm.mf.HasUniqueRef(last) {
+			t.Error("writing the first page unnecessarily copied the last page of the huge page")
+		}
+		// A short burst of adjacent writes may still be sparse.
+		burstEnd := addr + max(64<<10, 2*pageSizeAddr)
+		for a := addr + pageSizeAddr; a < burstEnd; a += pageSizeAddr {
+			write(a, a+pageSizeAddr)
+		}
+		if mm.mf.HasUniqueRef(last) {
+			t.Error("a short burst unnecessarily copied the last page of the huge page")
+		}
+		// A write spanning multiple copy units must still copy every requested page.
+		write(burstEnd, addr+huge+pageSizeAddr)
+		check(t, mm, as, addr, hostarch.AddrRange{addr, addr + huge + pageSizeAddr}, 2)
+		orig := make([]byte, size)
+		if n, err := unix.Pread(mm.mf.FD(), orig, int64(fr.Start)); err != nil || n != len(orig) {
+			t.Fatalf("Pread: got (%d, %v), want (%d, nil)", n, err, len(orig))
+		}
+		if !bytes.Equal(orig, bytes.Repeat([]byte{1}, len(orig))) {
+			t.Error("write modified the original pages")
+		}
+	})
 
 	for _, load := range []bool{false, true} {
 		t.Run(fmt.Sprintf("Write/loaded=%t", load), func(t *testing.T) {
