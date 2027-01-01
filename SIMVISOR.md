@@ -35,9 +35,9 @@ The branch `simvisor` is a gVisor release with these commits on top. For checkpo
 2.  **Continue from a checkpoint.** With `runsc checkpoint --leave-running
     --rebase`, a sandbox that keeps running saves only what changed since its
     last checkpoint.
-3.  **Shared memory.** Memory that was restored on demand and is only read stays
-    in the page cache of the host, once for all sandboxes that were restored from
-    the same checkpoint.
+3.  **Sharing checkpoint pages.** On systrap, eligible private copy-on-write
+    pages restored on demand can stay in the host page cache until written.
+    All restores from the same checkpoint can read those pages.
 4.  **Repeatable random numbers.** `runsc --random-seed=X run` makes the random
     numbers that programs get from the kernel a function of `X`.
 
@@ -69,11 +69,15 @@ Fixes that gVisor may want too:
 
 ## Usage
 
-Start with a running container named `box` and its OCI bundle in
-`$PWD/bundle`. Use a read-only root filesystem for this example. Choose a
-long-running process that can resume without reconnecting to outside
-services. Use the same `runsc` build, root and platform settings throughout.
-Run these commands from a directory where `base` and `next` do not exist.
+Restore requires a rootful sandbox. Use the same privileged shell, runtime
+build, state directory and platform settings throughout. Put the directory
+containing the chosen `runsc` first on `PATH` and check `runsc --version`.
+
+Start with a suitable OCI bundle in `$PWD/bundle`, a read-only root
+filesystem and a long-running process that can resume without reconnecting
+to outside services. Run `runsc run --bundle="$PWD/bundle" --detach box`
+if the original container is not already running. Choose a directory where
+`base` and `next` do not exist and use fresh container IDs for the branches.
 
 ```sh
 # Save a full checkpoint. Track changes in the running original.

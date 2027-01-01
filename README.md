@@ -47,8 +47,9 @@ root.
 ```sh
 out=$(mktemp -d)
 make copy TARGETS=//:release DESTINATION="$out" OPTIONS="-c opt"
-"$out/runsc" --version
-"$out/runsc" help checkpoint
+export PATH="$out:$PATH"
+runsc --version
+runsc help checkpoint
 ```
 
 [Restore two branches from one running container](SIMVISOR.md#usage) with
