@@ -246,6 +246,42 @@ for build settings.
 
 The fork uses the [gVisor license](LICENSE).
 
+## Checking a new upstream release
+
+These commands are manual. They never update a public branch or publish a
+build. Use a full clone on the committed tip of `simvisor`. The first command
+tests the checker against a tiny local repository. The second checks the fork
+against the newest numbered gVisor release.
+
+```sh
+simvisor/check-upstream-test.sh
+simvisor/check-upstream.sh
+```
+
+The checker finds the base from upstream release tags on the first-parent
+history. It replays the fork in a disposable clone, prints the commit
+comparison and exits unsuccessfully on conflicts or changed, added or
+dropped patches. For example, an accepted upstream fix might now be empty.
+Review that case before removing the patch. The manual GitHub workflow runs
+only this fast check. It requires Actions to be enabled separately.
+
+For the full check, use a trusted Linux x86-64 machine with Docker and
+the Ableger dependencies described below. The container tests require
+privileged Docker. Use absolute paths for `JDK`, `ABLEGER` and `OUT`.
+
+```sh
+export JDK=/path/to/jdk ABLEGER=/path/to/ableger OUT="$HOME/.cache/simvisor"
+simvisor/check-upstream.sh --test
+```
+
+This builds and tests the candidate even when upstream has not moved.
+The full check runs unit and container tests, Ableger, the branch
+comparisons and Foerster resampling. It keeps the binary and logs in a new
+`verify-*` directory below `OUT`. Compare the reported memory, image sizes
+and resampling times with previous builds on the same host. These observations
+have no automatic performance threshold. Run `simvisor/release.sh verify`
+to check a clean local candidate directly after resolving a conflict.
+
 ## Checking copies under systrap
 
 From this checkout, set `ABLEGER` to an Ableger checkout with its test and
