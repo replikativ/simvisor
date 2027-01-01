@@ -130,7 +130,7 @@ cannot restore a process.
 
 On demand, the loader tracks ranges that have no local contents yet.
 An offset identifies both a layer and a position in that layer's pages
-file. The [layer reader](pkg/sentry/state/stateio/fdreader.go) can go
+file. The [layer reader](https://github.com/replikativ/simvisor/blob/release-20261231.0-simvisor.1/pkg/sentry/state/stateio/fdreader.go) can go
 straight to that file. It need not apply a sequence of patches on each
 read. For example, assume three nonzero pages and two incremental saves.
 
@@ -144,26 +144,26 @@ The grandchild opens the root's data as `base_0.img`, the child's as
 `base_1.img` and its own as `pages.img`. With hard links, each version
 can keep its dependencies alive even after the original names disappear.
 Never edit a linked file in place. A full checkpoint starts a new chain.
-Ableger limits the number of bases to 32 in the [version used below](https://github.com/replikativ/ableger/blob/6e2097c8dea3aeb20ffe80e441d124eaa429256f/src/ableger/gvisor.clj).
+Ableger limits the number of bases to 32 in the [version used below](https://github.com/replikativ/ableger/blob/d4daaa51ab1a771b52f263dfb9d873a6e9ff38eb/src/ableger/gvisor.clj).
 
 ### A private page
 
-1. [TrackWrites](pkg/sentry/mm/save_restore.go) can mark private ranges
+1. [TrackWrites](https://github.com/replikativ/simvisor/blob/release-20261231.0-simvisor.1/pkg/sentry/mm/save_restore.go) can mark private ranges
    unchanged and require copy-on-write before restoring write permission.
    It skips this optimisation if the memory manager has pinned pages,
    since those pages could change without a write fault.
 2. For an eligible read-only, non-executable mapping, the
-   [memory manager](pkg/sentry/mm/address_space.go) can map an unloaded
+   [memory manager](https://github.com/replikativ/simvisor/blob/release-20261231.0-simvisor.1/pkg/sentry/mm/address_space.go) can map an unloaded
    range from its layer. Several sandboxes can then use the same cached
    file pages. Other accesses can require loading local backing.
-3. On a write, [the private fault path](pkg/sentry/mm/pma.go) can reuse
+3. On a write, [the private fault path](https://github.com/replikativ/simvisor/blob/release-20261231.0-simvisor.1/pkg/sentry/mm/pma.go) can reuse
    uniquely owned backing or make a copy. A successful
-   [OwnForWrite](pkg/sentry/pgalloc/layer.go) clears the unchanged bits
+   [OwnForWrite](https://github.com/replikativ/simvisor/blob/release-20261231.0-simvisor.1/pkg/sentry/pgalloc/layer.go) clears the unchanged bits
    before allowing a write. The old checkpoint remains immutable.
 
 ### Saving the next version
 
-[MemoryFile.SaveTo](pkg/sentry/pgalloc/save_restore.go) waits for loads
+[MemoryFile.SaveTo](https://github.com/replikativ/simvisor/blob/release-20261231.0-simvisor.1/pkg/sentry/pgalloc/save_restore.go) waits for loads
 already in progress. For an incremental save it can reference ranges
 still unloaded and those recorded as unchanged. For other allocated
 pages with a previous version it can read the old data and compare
@@ -182,8 +182,8 @@ keep a fixed base instead.
 
 Consider a writer and a reader in one sandbox that both map page B
 with `MAP_SHARED`. Giving the writer a private copy could leave the reader
-on the old page. Instead the [fault handler](pkg/sentry/mm/address_space.go)
-and [page loader](pkg/sentry/pgalloc/layer.go) can temporarily give both
+on the old page. Instead the [fault handler](https://github.com/replikativ/simvisor/blob/release-20261231.0-simvisor.1/pkg/sentry/mm/address_space.go)
+and [page loader](https://github.com/replikativ/simvisor/blob/release-20261231.0-simvisor.1/pkg/sentry/pgalloc/layer.go) can temporarily give both
 processes read-only views into the checkpoint. When B needs local backing,
 all overlapping views in **this sandbox** must go away. The next read
 then sees the same local bytes as the writer. Another restore has a
@@ -354,12 +354,12 @@ cover mapping failures without changing machine-wide limits.
 
 ## Compare four copies
 
-Use [branch-memory.clj](simvisor/branch-memory.clj) from this checkout
+Use [branch-memory.clj](https://github.com/replikativ/simvisor/blob/843356a5385e8f732ae8bb57071c2bde3b7bee2f/simvisor/branch-memory.clj) from this checkout
 with the released binaries. The comparison runs only the shared-file trial
 in a fresh container for each sample. This avoids carrying file cache from
 the earlier private-memory trial into the baseline.
 
-[shared-memory.py](simvisor/shared-memory.py) touches every 4 KiB page
+[shared-memory.py](https://github.com/replikativ/simvisor/blob/843356a5385e8f732ae8bb57071c2bde3b7bee2f/simvisor/shared-memory.py) touches every 4 KiB page
 of a 64 MiB in-memory file. It maps the file twice and forks a reader.
 After the first checkpoint we keep the original running and restore four
 copies. Checksums force all four copies to read the whole file. Each writes
@@ -374,7 +374,7 @@ Linux x86-64, Intel Core i7-8700K, systrap, Docker with cgroup v2,
 3 CPUs and 4 GiB per container, JDK 27 and Python 3.11. The builds were
 [gVisor release-20261231.0](https://github.com/gvisor/gvisor/releases/tag/release-20261231.0)
 and [simVisor release-20261231.0-simvisor.1](https://github.com/replikativ/simvisor/releases/tag/release-20261231.0-simvisor.1).
-Each entry is the median of three runs in MiB. The first three columns
+Each entry is the median of three runs in MiB. The first three numeric columns
 are total `memory.current` charges for the machines cgroup. The last
 column sums the lengths of the four new `pages.img` files, excluding
 the base, metadata and other files.
@@ -386,7 +386,7 @@ the base, metadata and other files.
 | simVisor local | 159.9 | 473.1 | 474.4 | 32.7 |
 | simVisor adaptive | 160.2 | 215.8 | 251.3 | 32.7 |
 
-For the [README](README.md#what-four-copies-cost), subtract the
+For the [README](https://github.com/replikativ/simvisor/blob/simvisor/README.md#what-four-copies-cost), subtract the
 `root 1` charge from `read 5` and `written 5` **within each run** and take
 the median of each difference. For a typical child take the median of
 the four lengths per run, then the median across runs. The extra charge
@@ -394,8 +394,9 @@ after reads ranged from 337.4 to 337.6 MiB for upstream and from 54.4
 to 56.5 MiB for adaptive. Rounding and taking separate medians can make
 the differences between columns slightly different.
 
-The two full runs use eager restore. Both incremental modes use on-demand
-restore. The local override disables shared checkpoint views and their
+Both full modes use the default background loader. It reads the entire
+image and can overlap execution. Both incremental modes load on demand.
+The local override disables shared checkpoint views and their
 write batching. Private pages can still benefit from copy-on-write.
 The difference between local and adaptive after reads is close to four
 times the file size. After writes, more of each file is local. The
@@ -410,13 +411,22 @@ than this example and spend time revoking mappings. Check your workload's
 
 Use a Linux x86-64 Docker host with cgroup v2 and permission to create
 sandboxes. Install the Clojure CLI. From the simVisor checkout, set
-`ABLEGER` to the absolute path of [Ableger at 6e2097c](https://github.com/replikativ/ableger/tree/6e2097c8dea3aeb20ffe80e441d124eaa429256f)
-and `JAVA_HOME` to the JDK. Set `FORK` and `OFFICIAL` to the absolute
-directories containing the respective unpacked binaries. Run this in
-Bash. If the JDK needs an extra configuration mount, pass it after
-the last Docker option as in [the branch checks](#checking-copies-under-systrap).
+`ABLEGER` to the absolute path of [Ableger at d4daaa5](https://github.com/replikativ/ableger/tree/d4daaa51ab1a771b52f263dfb9d873a6e9ff38eb)
+and `JAVA_HOME` to the JDK. That Ableger revision pins the two measured
+builds and verifies both archive checksums. Use fresh absolute paths
+for `FORK` and `OFFICIAL`. If the JDK needs an extra configuration mount,
+pass it after the last Docker option in the function below as in
+[the branch checks](#checking-copies-under-systrap).
+
+Run in Bash from [the checkout with the comparison code](https://github.com/replikativ/simvisor/tree/843356a5385e8f732ae8bb57071c2bde3b7bee2f). The
+runtime release predates the `COMPARE_SHARED` test option.
 
 ```bash
+builds=$(mktemp -d)
+FORK="$builds/simvisor"
+OFFICIAL="$builds/gvisor"
+"$ABLEGER/dev/fetch-gvisor.sh" simvisor "$FORK"
+"$ABLEGER/dev/fetch-gvisor.sh" official "$OFFICIAL"
 export JDK="$JAVA_HOME" MEM=4g CPUS=3 HEAP=512m SECS=480
 (cd "$ABLEGER" && clojure -P -A:test:foerster)
 compare_shared() {
@@ -435,8 +445,9 @@ MiB. Check for `branch checks passed` before using a run.
 
 ## Run sequential Monte Carlo
 
-Use the same environment and cached dependencies. The [Ableger driver](https://github.com/replikativ/ableger/blob/6e2097c8dea3aeb20ffe80e441d124eaa429256f/dev/smc.clj)
-runs [a Python random walk](https://github.com/replikativ/ableger/blob/6e2097c8dea3aeb20ffe80e441d124eaa429256f/foerster/test/ableger/walk.py)
+Use the [same environment and cached dependencies](#reproduce-the-comparison).
+You only need the simVisor build for this example. The [Ableger driver](https://github.com/replikativ/ableger/blob/d4daaa51ab1a771b52f263dfb9d873a6e9ff38eb/dev/smc.clj)
+runs [a Python random walk](https://github.com/replikativ/ableger/blob/d4daaa51ab1a771b52f263dfb9d873a6e9ff38eb/foerster/test/ableger/walk.py)
 under Foerster for seeds 0, 1 and 2.
 
 ```sh
@@ -463,7 +474,7 @@ seed in one run.
 | 8 | 3.559, 3.864, 4.035 | 65 | 12 | 20 | 1 |
 | 100 | 3.949, 3.885, 3.856 | 801 | 366 | 480 | 352 |
 
-The [exact filter](https://github.com/replikativ/ableger/blob/6e2097c8dea3aeb20ffe80e441d124eaa429256f/foerster/test/ableger/foerster_test.clj)
+The [exact filter](https://github.com/replikativ/ableger/blob/d4daaa51ab1a771b52f263dfb9d873a6e9ff38eb/foerster/test/ableger/foerster_test.clj)
 gives 3.830. The 480 copies count restores over the entire first run
 with 100 particles. Only 12 programs could be live at once. Timing and
 operation counts can vary even for fixed seeds. This exercise checks
