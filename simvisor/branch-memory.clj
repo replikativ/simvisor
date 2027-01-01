@@ -155,10 +155,10 @@
   (try
     (trial rt "/test/keeps.py" {(str (System/getProperty "user.dir") "/test/ableger") "/test"} false)
     (when (System/getenv "CHECK_SHARED_VIEWS")
-      (trial (update rt :flags conj "--experimental-shared-checkpoint-views=adaptive")
-             "/simvisor/shared-memory.py" {"/simvisor" "/simvisor"} true)
-      (doseq [policy ["local" "adaptive"]]
-        (println "Checking shared aliases with" policy)
-        (sequence-trial (update rt :flags conj (str "--experimental-shared-checkpoint-views=" policy))
-                        [1 2 3 4] (= policy "adaptive"))))
+      (trial rt "/simvisor/shared-memory.py" {"/simvisor" "/simvisor"} true)
+      (println "Checking shared aliases with the default policy")
+      (sequence-trial rt [1 2 3 4] true)
+      (println "Checking shared aliases with checkpoint views disabled")
+      (sequence-trial (update rt :flags conj "--experimental-shared-checkpoint-views=local")
+                      [1 2 3 4] false))
     (finally (m/close-runtime! rt) (shutdown-agents))))

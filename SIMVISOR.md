@@ -83,31 +83,37 @@ runsc restore --image-path=b --on-demand --bundle=... copy
 An incremental checkpoint needs the pages files of all earlier ones that it is
 based on, as `base_0.img` (the oldest), `base_1.img` and so on.
 
-## Experimental shared mappings
+## Shared memory on restore
 
-With systrap and on-demand restore, set the global runsc flag
-`--experimental-shared-checkpoint-views` before the `restore` command.
-It applies to non-executable shared mappings of in-memory tmpfs files,
-including shared anonymous memory.
+With systrap, `restore --on-demand` uses adaptive loading by default.
+Neither the application nor the caller needs to select a policy. The
+optimization applies to eligible non-executable shared mappings of
+in-memory tmpfs files, including shared anonymous memory. Applications
+can keep writing their files and need no file seals.
 
-*   `local` (default) loads pages on first access into the sandbox's memory.
-*   `adaptive` allows a read fault to map checkpoint data directly. When a write,
-    pin or file operation needs local backing, the loader first removes
-    overlapping views in this sandbox. Processes in the sandbox see the
-    same changes. Other restores keep their own state.
-    A write fault at either edge of a run can extend the mapping by
-    half the span so far, rounded down to a load unit and capped at
-    1 MiB per fault. The span includes speculative pages, so a single
-    write at the opposite edge of a long run can also load up to 1 MiB.
-    Short runs use ordinary mapping. A gap restarts the prediction.
+A read fault can map immutable checkpoint data directly. Before a write,
+pin or file operation needs local backing, the loader removes overlapping
+views in this sandbox. Processes in the sandbox see the same changes.
+Other restores keep their own state. The loader tracks at most 4,096
+views per memory file and falls back to ordinary local loading when it
+cannot add a view. If it cannot remove a required view, the access can
+fail to prevent stale reads.
 
-For example, to try this on a workload with many readers and sparse writes,
-use `runsc --experimental-shared-checkpoint-views=adaptive restore --on-demand`
-with the usual restore arguments. Applications need no file seals.
-Scanning and then overwriting all pages can cost more than using `local`.
-The experiment limits tracked views and falls back to local loading when
-it cannot add a view. If existing views cannot be removed, an access can
-fail. Leave the default in place outside experiments.
+A write fault at either edge of a run can extend the mapping by half
+the span so far, rounded down to a load unit and capped at 1 MiB per
+fault. The span includes speculative pages, so a single write at the
+opposite edge of a long run can also load up to 1 MiB. Short runs use
+ordinary mapping. A gap restarts the prediction.
+
+Scanning and then overwriting all pages can cost more than loading
+locally on first access. A write to a widely shared page can also take
+longer because the loader must revoke all its aliases. To diagnose a
+regression or disable both optimizations, use
+`runsc --experimental-shared-checkpoint-views=local restore --on-demand`
+when restoring into a new sandbox. If you create the sandbox separately,
+pass the flag to `runsc create` instead. The sandbox retains the policy
+selected at creation. Both settings use the same loader and checkpoint
+format. The flag accepts `adaptive` to select the default explicitly.
 
 ### Mapping lifetime
 
@@ -213,10 +219,11 @@ machines cgroup charge includes that cache. Both exclude the Java driver.
 Neither measures just the shared guest pages.
 
 The branch check also runs seeded shared-memory operations on Linux
-and on two generations of restored sandboxes in both modes. Two processes
-check shared bytes after synchronized writes. The test compares each
-sequence with Linux and checks that adaptive restores actually borrow
-and revoke views. The release script runs these checks when ABLEGER is set.
+and on two generations of restored sandboxes with the default and the
+local override. Two processes check shared bytes after synchronized
+writes. The test compares each sequence with Linux and checks that
+default restores actually borrow and revoke views. The release script
+runs these checks when ABLEGER is set.
 
 The last three lines of SMC results come from Ableger's seeded Foerster
 example with eight particles. Compare means and copy counts across builds.
