@@ -111,7 +111,83 @@ example branches, run `runsc delete --force branch-a` and
 An incremental checkpoint needs the pages files of all earlier ones that it is
 based on, as `base_0.img` (the oldest), `base_1.img` and so on.
 
+## How a checkpoint reuses pages
+
+There are two independent decisions. At **restore**, can a sandbox read
+bytes from an earlier file without allocating local backing? At **save**,
+can it refer to an earlier file without writing those bytes again? A page
+that the loader copied into local memory can still be identical at save
+time. This is why two restores can use very different amounts of RAM but
+produce incremental images of the same size.
+
+### From a guest address to a file
+
+The Sentry tracks the guest's virtual mappings and their translations.
+For memory backed by the Sentry's `pgalloc.MemoryFile`, a translation
+identifies a range in that memory file. A checkpoint records the kernel
+state and the contents of committed memory. The `pages.img` file alone
+cannot restore a process.
+
+On demand, the loader tracks ranges that have no local contents yet.
+An offset identifies both a layer and a position in that layer's pages
+file. The [layer reader](pkg/sentry/state/stateio/fdreader.go) can go
+straight to that file. It need not apply a sequence of patches on each
+read. For example, assume three nonzero pages and two incremental saves.
+
+| Saved version | Page A | Page B | Page C | New data in this version |
+|---|---|---|---|---|
+| Root | layer 0 | layer 0 | layer 0 | A, B, C |
+| Child changes B | layer 0 | layer 1 | layer 0 | B |
+| Grandchild changes C | layer 0 | layer 1 | layer 2 | C |
+
+The grandchild opens the root's data as `base_0.img`, the child's as
+`base_1.img` and its own as `pages.img`. With hard links, each version
+can keep its dependencies alive even after the original names disappear.
+Never edit a linked file in place. A full checkpoint starts a new chain.
+Ableger limits the number of bases to 32 in the [version used below](https://github.com/replikativ/ableger/blob/6e2097c8dea3aeb20ffe80e441d124eaa429256f/src/ableger/gvisor.clj).
+
+### A private page
+
+1. [TrackWrites](pkg/sentry/mm/save_restore.go) can mark private ranges
+   unchanged and require copy-on-write before restoring write permission.
+   It skips this optimisation if the memory manager has pinned pages,
+   since those pages could change without a write fault.
+2. For an eligible read-only, non-executable mapping, the
+   [memory manager](pkg/sentry/mm/address_space.go) can map an unloaded
+   range from its layer. Several sandboxes can then use the same cached
+   file pages. Other accesses can require loading local backing.
+3. On a write, [the private fault path](pkg/sentry/mm/pma.go) can reuse
+   uniquely owned backing or make a copy. A successful
+   [OwnForWrite](pkg/sentry/pgalloc/layer.go) clears the unchanged bits
+   before allowing a write. The old checkpoint remains immutable.
+
+### Saving the next version
+
+[MemoryFile.SaveTo](pkg/sentry/pgalloc/save_restore.go) waits for loads
+already in progress. For an incremental save it can reference ranges
+still unloaded and those recorded as unchanged. For other allocated
+pages with a previous version it can read the old data and compare
+page by page. Even a page written and then restored to its original
+contents can qualify. If a comparison read fails, the saver can write
+the local page again. This work costs CPU and I/O even if the result is
+a small file.
+
+The saver records references to earlier ranges in the checkpoint
+metadata. With `--leave-running --rebase`, the live sandbox adopts the
+completed save as its next comparison base. This is independent of whether
+a restored copy has started. The [CLI example](#usage) shows how to
+keep a fixed base instead.
+
 ## Shared memory on restore
+
+Consider a writer and a reader in one sandbox that both map page B
+with `MAP_SHARED`. Giving the writer a private copy could leave the reader
+on the old page. Instead the [fault handler](pkg/sentry/mm/address_space.go)
+and [page loader](pkg/sentry/pgalloc/layer.go) can temporarily give both
+processes read-only views into the checkpoint. When B needs local backing,
+all overlapping views in **this sandbox** must go away. The next read
+then sees the same local bytes as the writer. Another restore has a
+separate loader and can keep its original views.
 
 With systrap, `restore --on-demand` uses adaptive loading by default.
 Neither the application nor the caller needs to select a policy. The
@@ -275,3 +351,121 @@ example with eight particles. Compare means and copy counts across builds.
 Scheduling can change timings and the number of freezes. These exercises
 run under ordinary conditions. The memory manager and systrap unit tests
 cover mapping failures without changing machine-wide limits.
+
+## Compare four copies
+
+Use [branch-memory.clj](simvisor/branch-memory.clj) from this checkout
+with the released binaries. The comparison runs only the shared-file trial
+in a fresh container for each sample. This avoids carrying file cache from
+the earlier private-memory trial into the baseline.
+
+[shared-memory.py](simvisor/shared-memory.py) touches every 4 KiB page
+of a 64 MiB in-memory file. It maps the file twice and forks a reader.
+After the first checkpoint we keep the original running and restore four
+copies. Checksums force all four copies to read the whole file. Each writes
+a distinct byte value to 2,047 pages, truncates and regrows the last byte
+and writes one byte at the midpoint through the file descriptor. The test
+checks agreement between both mappings and the other process, divergence
+between copies, and the contents of each restored child and the original.
+
+### Measurements
+
+Linux x86-64, Intel Core i7-8700K, systrap, Docker with cgroup v2,
+3 CPUs and 4 GiB per container, JDK 27 and Python 3.11. The builds were
+[gVisor release-20261231.0](https://github.com/gvisor/gvisor/releases/tag/release-20261231.0)
+and [simVisor release-20261231.0-simvisor.1](https://github.com/replikativ/simvisor/releases/tag/release-20261231.0-simvisor.1).
+Each entry is the median of three runs in MiB. The first three columns
+are total `memory.current` charges for the machines cgroup. The last
+column sums the lengths of the four new `pages.img` files, excluding
+the base, metadata and other files.
+
+| Build and mode | Original after save | Five after reads | Five after writes | Four new images |
+|---|---:|---:|---:|---:|
+| gVisor full | 160.4 | 497.8 | 497.6 | 283.6 |
+| simVisor full | 160.2 | 495.9 | 496.9 | 283.2 |
+| simVisor local | 159.9 | 473.1 | 474.4 | 32.7 |
+| simVisor adaptive | 160.2 | 215.8 | 251.3 | 32.7 |
+
+For the [README](README.md#what-four-copies-cost), subtract the
+`root 1` charge from `read 5` and `written 5` **within each run** and take
+the median of each difference. For a typical child take the median of
+the four lengths per run, then the median across runs. The extra charge
+after reads ranged from 337.4 to 337.6 MiB for upstream and from 54.4
+to 56.5 MiB for adaptive. Rounding and taking separate medians can make
+the differences between columns slightly different.
+
+The two full runs use eager restore. Both incremental modes use on-demand
+restore. The local override disables shared checkpoint views and their
+write batching. Private pages can still benefit from copy-on-write.
+The difference between local and adaptive after reads is close to four
+times the file size. After writes, more of each file is local. The
+incremental saves can still reuse identical pages in either case.
+
+These samples include cache and per-sandbox costs. They measure neither
+peak memory nor elapsed time. A write-heavy workload can use more memory
+than this example and spend time revoking mappings. Check your workload's
+[restore counters](#measuring-a-restore) and latency before sizing a pool.
+
+### Reproduce the comparison
+
+Use a Linux x86-64 Docker host with cgroup v2 and permission to create
+sandboxes. Install the Clojure CLI. From the simVisor checkout, set
+`ABLEGER` to the absolute path of [Ableger at 6e2097c](https://github.com/replikativ/ableger/tree/6e2097c8dea3aeb20ffe80e441d124eaa429256f)
+and `JAVA_HOME` to the JDK. Set `FORK` and `OFFICIAL` to the absolute
+directories containing the respective unpacked binaries. Run this in
+Bash. If the JDK needs an extra configuration mount, pass it after
+the last Docker option as in [the branch checks](#checking-copies-under-systrap).
+
+```bash
+export JDK="$JAVA_HOME" MEM=4g CPUS=3 HEAP=512m SECS=480
+(cd "$ABLEGER" && clojure -P -A:test:foerster)
+compare_shared() {
+  RUNSC_DIR="$1" "$ABLEGER/dev/run.sh" "$PWD/simvisor/branch-memory.clj" \
+    -e COMPARE_SHARED="$2" -v "$PWD/simvisor:/simvisor:ro"
+}
+compare_shared "$OFFICIAL" full
+compare_shared "$FORK" full
+compare_shared "$FORK" local
+compare_shared "$FORK" adaptive
+```
+
+Repeat each mode three times, varying the order. Use the final byte
+count on each sample line (`bytes charged`). Divide by 1,048,576 for
+MiB. Check for `branch checks passed` before using a run.
+
+## Run sequential Monte Carlo
+
+Use the same environment and cached dependencies. The [Ableger driver](https://github.com/replikativ/ableger/blob/6e2097c8dea3aeb20ffe80e441d124eaa429256f/dev/smc.clj)
+runs [a Python random walk](https://github.com/replikativ/ableger/blob/6e2097c8dea3aeb20ffe80e441d124eaa429256f/foerster/test/ableger/walk.py)
+under Foerster for seeds 0, 1 and 2.
+
+```sh
+RUNSC_DIR="$FORK" INCREMENTAL=1 ALIASES=:foerster \
+  "$ABLEGER/dev/run.sh" "$ABLEGER/dev/smc.clj" -e N=8 -e LIVE=12
+```
+
+The guest asks for samples and reports observations through Ableger.
+Foerster weights particles by the likelihood of each observation. This
+driver requests resampling at every observation. A particle with one
+successor can continue in place. If several successors need the same
+state, Ableger can freeze it and resume copies. Each successor receives
+its own subsequent draws. A plain checkpoint of a program with its own
+random generator would preserve the generator's state too.
+
+`N` is the number of particles. `LIVE` bounds the number of live programs
+the host keeps. A smaller limit can force extra freezes and restores.
+Try changing `N=8` to `N=100` with the same live limit. These are
+the estimated final positions and the total operations for the first
+seed in one run.
+
+| Particles | Means for seeds 0, 1, 2 | Messages (seed 0) | Freezes | Copies | Evictions |
+|---|---|---:|---:|---:|---:|
+| 8 | 3.559, 3.864, 4.035 | 65 | 12 | 20 | 1 |
+| 100 | 3.949, 3.885, 3.856 | 801 | 366 | 480 | 352 |
+
+The [exact filter](https://github.com/replikativ/ableger/blob/6e2097c8dea3aeb20ffe80e441d124eaa429256f/foerster/test/ableger/foerster_test.clj)
+gives 3.830. The 480 copies count restores over the entire first run
+with 100 particles. Only 12 programs could be live at once. Timing and
+operation counts can vary even for fixed seeds. This exercise checks
+the inference workflow. The memory comparison above is a separate
+workload.
