@@ -89,8 +89,8 @@
           (verify live initial)
           (sample rt "written" 5)
           (check-boot rt live)
-          (when (:incremental? rt) (check-stats rt (first siblings) shared?))
           (doseq [[branch expected] (map vector siblings changed)]
+            (when (:incremental? rt) (check-stats rt branch shared?))
             (verify branch expected)
             (let [snapshot (m/freeze-live! rt branch)]
               (if (:incremental? rt)
