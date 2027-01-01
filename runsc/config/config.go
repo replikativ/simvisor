@@ -505,6 +505,10 @@ type Config struct {
 	// TestOnlyAutosaveResume indicates save resume for syscall tests.
 	TestOnlyAutosaveResume bool `flag:"TESTONLY-autosave-resume"`
 
+	// SharedCheckpointViews enables experimental read-only checkpoint views
+	// and sequential write batching for shared memory on demand.
+	SharedCheckpointViews SharedViewPolicy `flag:"experimental-shared-checkpoint-views"`
+
 	// RestoreSpecValidation indicates the level of spec validation to be
 	// performed during restore.
 	RestoreSpecValidation RestoreSpecValidationPolicy `flag:"restore-spec-validation"`
@@ -1970,6 +1974,44 @@ func (p SandboxCPUPolicy) Quota(quota int64, period uint64) int64 {
 	}
 	return int64(math.Round(min(max(policyQuota, minCPUQuota), maxCPUQuota)))
 }
+
+// SharedViewPolicy selects how on-demand restore handles shared memory.
+type SharedViewPolicy int
+
+// SharedViewPolicy values.
+const (
+	// SharedLocal loads local backing on the first access.
+	SharedLocal SharedViewPolicy = iota
+	// SharedAdaptive maps checkpoint views and batches sequential writes.
+	SharedAdaptive
+)
+
+// Set implements flag.Value.
+func (p *SharedViewPolicy) Set(v string) error {
+	switch v {
+	case "local":
+		*p = SharedLocal
+	case "adaptive":
+		*p = SharedAdaptive
+	default:
+		return fmt.Errorf("invalid shared checkpoint view policy %q", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to a copy of p.
+func (p SharedViewPolicy) Ptr() *SharedViewPolicy { return &p }
+
+// Get implements flag.Getter.
+func (p *SharedViewPolicy) Get() any { return *p }
+
+// String implements flag.Value.
+func (p SharedViewPolicy) String() string {
+	return [...]string{"local", "adaptive"}[p]
+}
+
+// Enabled reports whether to use adaptive shared memory restore.
+func (p SharedViewPolicy) Enabled() bool { return p == SharedAdaptive }
 
 // RestoreSpecValidationPolicy dictates how spec validation should be handled.
 type RestoreSpecValidationPolicy int

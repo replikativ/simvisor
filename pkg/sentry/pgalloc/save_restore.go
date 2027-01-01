@@ -1626,10 +1626,11 @@ type AsyncPagesFileLoad struct {
 	// no other read is in flight.
 	throttled atomicbitops.Bool
 
-	// onDemand and layers are as in AsyncPagesFileLoadOpts. They are
+	// onDemand, sharedViews and layers are as in AsyncPagesFileLoadOpts. They are
 	// immutable.
-	onDemand bool
-	layers   uint64
+	onDemand    bool
+	sharedViews bool
+	layers      uint64
 
 	// layerFiles are the files that ar reads if pages are loaded on demand and
 	// ar provides them, or nil. layerFiles is immutable.
@@ -1738,6 +1739,13 @@ type asyncMemoryFileLoad struct {
 	// unloaded is protected by pf.mu.
 	unloaded aplUnloadedSet
 
+	// Platform aliases of unloaded pages, protected by pf.mu. A busy
+	// address space retains its records while a platform call is in flight.
+	views      map[LayerViewSpace]*spaceViews
+	viewCount  int
+	revoking   int
+	everShared atomicbitops.Bool
+
 	// lfDone is true if MemoryFile.LoadFrom() has finished inserting into
 	// unloaded. lfDone is protected by pf.mu.
 	lfDone bool
@@ -1829,6 +1837,9 @@ type AsyncPagesFileLoadOpts struct {
 	// never.
 	OnDemand bool
 
+	// SharedViews permits mapping shared memory from the checkpoint on read faults. Requires OnDemand.
+	SharedViews bool
+
 	// Layers is the number of pages files that the reader provides, at the
 	// offsets defined by stateio.LayerOffset. 0 means 1.
 	Layers uint64
@@ -1860,6 +1871,7 @@ func StartAsyncPagesFileLoad(ar stateio.AsyncReader, doneCallback func(error), t
 		maxReadBytes:     maxReadBytes,
 		throttled:        atomicbitops.FromBool(opts.Throttled),
 		onDemand:         opts.OnDemand,
+		sharedViews:      opts.SharedViews,
 		layers:           max(opts.Layers, 1),
 		layerFiles:       layerFiles,
 		qavail:           maxParallel,
@@ -1960,6 +1972,26 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 		// A previous error means that fr will never be loaded.
 		apfl.mu.Unlock()
 		return err
+	}
+	if amfl.viewCount != 0 {
+		if amfl.unloaded.IsEmptyRange(fr) {
+			apfl.mu.Unlock()
+			return nil
+		}
+		if !amfl.revokeViewsLocked(fr) {
+			apfl.mu.Unlock()
+			return linuxerr.ENOMEM
+		}
+		// Revocation may drop mu. A failed loader cannot service a
+		// newly queued request.
+		if err := apfl.err(); err != nil {
+			resident := amfl.unloaded.IsEmptyRange(fr)
+			apfl.mu.Unlock()
+			if resident {
+				return nil
+			}
+			return err
+		}
 	}
 	w := aplWaiterPool.Get().(*aplWaiter)
 	defer aplWaiterPool.Put(w)

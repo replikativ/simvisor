@@ -34,9 +34,9 @@ The branch `simvisor` is a gVisor release with these commits on top. For checkpo
 2.  **Continue from a checkpoint.** With `runsc checkpoint --leave-running
     --rebase`, a sandbox that keeps running saves only what changed since its
     last checkpoint.
-3.  **Shared memory.** Memory that was restored on demand and is only read stays
-    in the page cache of the host, once for all sandboxes that were restored from
-    the same checkpoint.
+3.  **Sharing checkpoint pages.** On systrap, eligible private copy-on-write
+    pages restored on demand can stay in the host page cache until written.
+    All restores from the same checkpoint can read those pages.
 4.  **Repeatable random numbers.** `runsc --random-seed=X run` makes the random
     numbers that programs get from the kernel a function of `X`.
 
@@ -82,6 +82,29 @@ runsc restore --image-path=b --on-demand --bundle=... copy
 
 An incremental checkpoint needs the pages files of all earlier ones that it is
 based on, as `base_0.img` (the oldest), `base_1.img` and so on.
+
+## Experimental shared mappings
+
+With systrap and on-demand restore, set the global runsc flag
+`--experimental-shared-checkpoint-views` before the `restore` command.
+It applies to non-executable shared mappings of in-memory tmpfs files,
+including shared anonymous memory.
+
+*   `local` (default) loads pages on first access into the sandbox's memory.
+*   `adaptive` allows a read fault to map checkpoint data directly. When a write,
+    pin or file operation needs local backing, the loader first removes
+    overlapping views in this sandbox. Processes in the sandbox see the
+    same changes. Other restores keep their own state.
+    Consecutive write faults grow the write window up to 1 MiB.
+    A gap restarts the prediction.
+
+For example, to try this on a workload with many readers and sparse writes,
+use `runsc --experimental-shared-checkpoint-views=adaptive restore --on-demand`
+with the usual restore arguments. Applications need no file seals.
+Scanning and then overwriting all pages can cost more than using `local`.
+The experiment limits tracked views and falls back to local loading when
+it cannot add a view. If existing views cannot be removed, an access can
+fail. Leave the default in place outside experiments.
 
 ## Random numbers
 

@@ -262,7 +262,7 @@ func (mm *MemoryManager) evictMappingsLocked(as platform.EvictableAddressSpace) 
 
 // unmapASLocked removes all AddressSpace mappings for addresses in ar.
 //
-// +checklocksread:mm.activeMu
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) unmapASLocked(ar hostarch.AddrRange) {
 	if ar.Length() == 0 {
 		return
@@ -275,6 +275,10 @@ func (mm *MemoryManager) unmapASLocked(ar hostarch.AddrRange) {
 	// passed ranges that include addresses that can't be mapped by the
 	// application.
 	ar = ar.Intersect(mm.applicationAddrRange())
+	if as, ok := mm.as.(pgalloc.LayerViewSpace); ok && ar.Length() != 0 {
+		ar = mm.mf.SharedUnmapRange(as, ar)
+		defer mm.mf.ForgetSharedViews(as, ar)
+	}
 	if as, ok := mm.as.(platform.EvictableAddressSpace); ok {
 		// An explicit invalidation may free space for future faults.
 		if mm.faultCooldown.Load() != 0 {

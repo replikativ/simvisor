@@ -448,9 +448,10 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 		// For background restore, throttle page loading until the kernel is
 		// restored, so that restore does not wait behind page reads.
 		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, cm.restorer.mainMF, timer.Fork("PagesFileLoader"), pgalloc.AsyncPagesFileLoadOpts{
-			Throttled: o.Background,
-			OnDemand:  o.OnDemand,
-			Layers:    uint64(o.NumBasePagesFiles) + 1,
+			Throttled:   o.Background,
+			OnDemand:    o.OnDemand,
+			SharedViews: cm.l.root.conf.SharedCheckpointViews.Enabled(),
+			Layers:      uint64(o.NumBasePagesFiles) + 1,
 		}) // transfers ownership
 		pagesMetadata = nil
 		pagesFile = nil
