@@ -95,8 +95,9 @@ including shared anonymous memory.
     pin or file operation needs local backing, the loader first removes
     overlapping views in this sandbox. Processes in the sandbox see the
     same changes. Other restores keep their own state.
-    Consecutive write faults grow the write window up to 1 MiB.
-    A gap restarts the prediction.
+    After consecutive write faults, the next mapping can cover half the
+    contiguous span so far, rounded down to a load unit and capped at
+    1 MiB. Short runs use ordinary mapping. A gap restarts the prediction.
 
 For example, to try this on a workload with many readers and sparse writes,
 use `runsc --experimental-shared-checkpoint-views=adaptive restore --on-demand`
@@ -105,6 +106,26 @@ Scanning and then overwriting all pages can cost more than using `local`.
 The experiment limits tracked views and falls back to local loading when
 it cannot add a view. If existing views cannot be removed, an access can
 fail. Leave the default in place outside experiments.
+
+## Measuring a restore
+
+Run `runsc events --stats <sandbox-id>` on the running root container of
+an on-demand restore. Compare `data.restore` before and after the work of
+interest. Counters start fresh for each restore and remain available after
+loading finishes. They cover the sandbox's main memory file.
+
+*   `loaded_bytes` counts bytes read into local backing by the page loader.
+    `waits` counts completed waits for loads and `wait_ns` sums their times.
+    Concurrent waits overlap. These times exclude revocation.
+*   `views` and `view_bytes` count successful shared checkpoint mappings.
+    Aliases and repeated mappings count again, so these numbers cannot
+    tell how much memory was saved. Check account usage for that.
+*   `revoked_views` counts mappings removed to establish local backing.
+    `revocation_failures` counts failed requests to remove those mappings.
+
+For example, a scan with many views and few loaded bytes can be cheap,
+but check the next update too. A writer may have to load much of what
+the scan could borrow.
 
 ## Random numbers
 

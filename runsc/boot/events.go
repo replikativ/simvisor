@@ -68,6 +68,9 @@ func (cm *containerManager) Event(cid *string, out *sentryapi.EventOut) error {
 		return err
 	}
 	out.Event.Data.Pids.Current = uint64(pids)
+	if *cid == cm.l.sandboxID {
+		out.Event.Data.Restore = cm.l.k.MemoryFile().RestoreStats()
+	}
 
 	networkStats, err := cm.l.networkStats()
 	if err != nil {

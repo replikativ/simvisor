@@ -2186,10 +2186,10 @@ func TestMappingPressureLaterWindow(t *testing.T) {
 
 func TestSharedWriteStream(t *testing.T) {
 	const u = hostarch.Addr(128 << 10)
-	w := hostarch.AddrRange{0, 20 * u}
+	w := hostarch.AddrRange{0, 30 * u}
 	for _, reverse := range []bool{false, true} {
 		var s sharedWriteStream
-		for _, want := range []struct{ i, end hostarch.Addr }{{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 6}, {6, 10}, {10, 18}, {18, 20}, {1, 0}} {
+		for _, want := range []struct{ i, end hostarch.Addr }{{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 6}, {6, 9}, {9, 13}, {13, 19}, {19, 27}, {27, 30}, {1, 0}} {
 			start := want.i * u
 			batch := hostarch.AddrRange{}
 			if want.end != 0 {
