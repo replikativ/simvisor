@@ -109,6 +109,27 @@ The experiment limits tracked views and falls back to local loading when
 it cannot add a view. If existing views cannot be removed, an access can
 fail. Leave the default in place outside experiments.
 
+### Mapping lifetime
+
+The file's MappingSet records guest mappings. The memory manager keeps
+the translation to sandbox memory even when a read fault maps checkpoint
+pages in the host. Only the page loader knows which ranges remain
+unloaded. Its view records track temporary host mappings, including
+reservations in flight. They do not change the file's translation.
+
+The loader reserves a view before mapping and drops its lock for platform
+calls. Before local access, MemoryFile.AwaitLoad must revoke overlapping
+views across the sandbox. It can fail. It does not give a writer ownership
+of private copy-on-write pages. DataFD and MapInternal use this same gate.
+A partial truncate prepares the retained page before publishing the new size.
+
+An explicit unmap removes whole overlapping views. Before address space
+reuse the memory manager drops all remaining records for that space.
+Best-effort host eviction can leave a conservative record. A later read
+can fall back to local loading. Calling MappingSpace.Invalidate from a
+fault to remove aliases would require taking other memory managers'
+active locks while holding the faulting memory manager's lock.
+
 ## Measuring a restore
 
 Run `runsc events --stats <sandbox-id>` on the running root container of
@@ -190,6 +211,12 @@ bytes from one to five live sandboxes.
 Held bytes include sandbox overhead and exclude inactive file cache. The
 machines cgroup charge includes that cache. Both exclude the Java driver.
 Neither measures just the shared guest pages.
+
+The branch check also runs seeded shared-memory operations on Linux
+and on two generations of restored sandboxes in both modes. Two processes
+check shared bytes after synchronized writes. The test compares each
+sequence with Linux and checks that adaptive restores actually borrow
+and revoke views. The release script runs these checks when ABLEGER is set.
 
 The last three lines of SMC results come from Ableger's seeded Foerster
 example with eight particles. Compare means and copy counts across builds.

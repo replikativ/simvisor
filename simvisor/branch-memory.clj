@@ -8,7 +8,7 @@
   (let [reply (future (.readLine ^java.io.BufferedReader (io/reader out)))
         line (deref reply 30000 nil)]
     (when-not (and line (re-matches #"\d+( \d+){4}" line))
-      (throw (ex-info "Missing or invalid guest reply" {:command command :reply line})))
+      (throw (ex-info (str "Invalid reply to " command ": " (pr-str line)) {:command command :reply line})))
     line))
 
 (defn verify [branch expected]
@@ -96,6 +96,59 @@
         (doseq [copy @copies] (m/end! rt copy))
         (m/end! rt live)))))
 
+(defn compare-step [branch seed expected]
+  (let [actual (ask branch seed)]
+    (when-not (= expected actual)
+      (throw (ex-info "Sequence differs from Linux"
+                      {:seed seed :expected expected :actual actual})))))
+
+(defn reference [guest seed]
+  (let [commands [0 seed 0 (+ 100 seed) 0]
+        {:keys [exit out err]} (shell/sh "python3" guest :in (str (str/join "\n" commands) "\n"))
+        expected (str/split-lines out)]
+    (when-not (and (zero? exit) (= (count commands) (count expected)))
+      (throw (ex-info "Invalid Linux reference" {:seed seed :error err :output out})))
+    expected))
+
+(defn with-snapshot [rt live f]
+  (let [snapshot (m/freeze-live! rt live)]
+    (try (f snapshot) (finally (m/discard! rt snapshot)))))
+
+(defn check-descendant [rt branch seed expected]
+  (with-snapshot
+    rt branch
+    (fn [snapshot]
+      (let [child (m/continue-live! rt snapshot)]
+        (try
+          (compare-step child 0 (expected 2))
+          (compare-step child (+ 100 seed) (expected 3))
+          (compare-step child 0 (expected 4))
+          (compare-step branch 0 (expected 2))
+          (finally (m/end! rt child)))))))
+
+(defn sequence-trial [rt seeds shared?]
+  (let [guest "/simvisor/alias-sequence.py"
+        live (m/start-live! rt {:rootfs "/" :command ["python3" guest]
+                                :account "trial" :reseed :same
+                                :mounts {"/simvisor" "/simvisor"}})]
+    (try
+      (let [initial (ask live 0)]
+        (with-snapshot
+          rt live
+          (fn [root]
+            (doseq [seed seeds]
+              (let [expected (reference guest seed)
+                    branch (m/continue-live! rt root)]
+                (try
+                  (compare-step branch 0 (expected 0))
+                  (compare-step branch seed (expected 1))
+                  (check-stats rt live branch shared?)
+                  (check-descendant rt branch seed expected)
+                  (compare-step live 0 initial)
+                  (finally (m/end! rt branch))))
+              (println "alias sequence passed" seed)))))
+      (finally (m/end! rt live)))))
+
 (let [rt (m/open-runtime {:runsc (System/getenv "RUNSC") :store "/tmp/branches"
                           :cgroup (System/getenv "CGROUP") :incremental? true
                           :flags ["--ignore-cgroups" "--platform=systrap"]})]
@@ -103,5 +156,9 @@
     (trial rt "/test/keeps.py" {(str (System/getProperty "user.dir") "/test/ableger") "/test"} false)
     (when (System/getenv "CHECK_SHARED_VIEWS")
       (trial (update rt :flags conj "--experimental-shared-checkpoint-views=adaptive")
-             "/simvisor/shared-memory.py" {"/simvisor" "/simvisor"} true))
+             "/simvisor/shared-memory.py" {"/simvisor" "/simvisor"} true)
+      (doseq [policy ["local" "adaptive"]]
+        (println "Checking shared aliases with" policy)
+        (sequence-trial (update rt :flags conj (str "--experimental-shared-checkpoint-views=" policy))
+                        [1 2 3 4] (= policy "adaptive"))))
     (finally (m/close-runtime! rt) (shutdown-agents))))
