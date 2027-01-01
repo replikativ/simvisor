@@ -1576,7 +1576,8 @@ func (*testSharedSource) SupportsSharedViews() bool { return true }
 
 type testSharedAS struct {
 	*layerAddressSpace
-	onRevoke func()
+	onRevoke  func()
+	failUnmap bool
 }
 
 func (as *testSharedAS) MapCheckpointView(addr hostarch.Addr, file memmap.File, fr memmap.FileRange) error {
@@ -1584,12 +1585,36 @@ func (as *testSharedAS) MapCheckpointView(addr hostarch.Addr, file memmap.File, 
 }
 
 func (as *testSharedAS) TryUnmap(ar hostarch.AddrRange) bool {
+	if as.failUnmap {
+		return false
+	}
 	if fn := as.onRevoke; fn != nil {
 		as.onRevoke = nil
 		fn()
 	}
 	as.Unmap(ar.Start, uint64(ar.Length()))
 	return true
+}
+
+// refusingSharedAS records the attempted checkpoint view and the local
+// mapping that replaces it.
+type refusingSharedAS struct {
+	*testSharedAS
+	attempt, local hostarch.AddrRange
+}
+
+func (as *refusingSharedAS) MapCheckpointView(addr hostarch.Addr, _ memmap.File, fr memmap.FileRange) error {
+	as.attempt = addr.MustToRange(fr.Length())
+	return linuxerr.ENOMEM
+}
+
+func (as *refusingSharedAS) MapFile(addr hostarch.Addr, file memmap.File, fr memmap.FileRange, _ hostarch.AccessType, _ bool) error {
+	if file != as.mf {
+		return linuxerr.EIO
+	}
+	as.local = addr.MustToRange(fr.Length())
+	_, err := file.DataFD(fr)
+	return err
 }
 
 // TestUnloadedPages tests that application mappings of a checkpoint instead of
@@ -1611,6 +1636,7 @@ func TestUnloadedPages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Allocate got err %v want nil", err)
 	}
+	defer src.DecRef(fr)
 	if _, err := unix.Pwrite(src.FD(), bytes.Repeat([]byte{1}, int(size)), int64(fr.Start)); err != nil {
 		t.Fatalf("Pwrite got err %v want nil", err)
 	}
@@ -1646,17 +1672,18 @@ func TestUnloadedPages(t *testing.T) {
 			t.Fatalf("LoadFrom got err %v want nil", err)
 		}
 		apfl.MemoryFilesDone()
+		files := mf.LayerFiles()
+		t.Cleanup(func() { files.Close() })
 		return mf
 	}
-	t.Run("SharedPin", func(t *testing.T) {
-		mf := restoreFile(t)
+	shared := func(t *testing.T, mf *pgalloc.MemoryFile, as platform.AddressSpace) (*MemoryManager, []hostarch.Addr) {
+		t.Helper()
 		mm := testMemoryManager(ctx, t)
 		mm.mf = mf
-		as := &testSharedAS{layerAddressSpace: &layerAddressSpace{mf: mf, layers: make(map[hostarch.Addr]struct{})}}
 		mm.as = as
-		defer mm.DecUsers(ctx)
+		t.Cleanup(func() { mm.DecUsers(ctx) })
 		source := &testSharedSource{NewSpecialMappable("shared", mf, fr)}
-		defer source.DecRef(ctx)
+		t.Cleanup(func() { source.DecRef(ctx) })
 		addrs := make([]hostarch.Addr, 2)
 		for i := range addrs {
 			addr, err := mm.MMap(ctx, memmap.MMapOpts{
@@ -1668,6 +1695,29 @@ func TestUnloadedPages(t *testing.T) {
 			}
 			addrs[i] = addr
 		}
+		return mm, addrs
+	}
+	t.Run("SharedViewRefused", func(t *testing.T) {
+		mf := restoreFile(t)
+		as := &refusingSharedAS{testSharedAS: &testSharedAS{layerAddressSpace: &layerAddressSpace{mf: mf}}}
+		mm, addrs := shared(t, mf, as)
+		unit := mf.AsyncLoadUnit()
+		fault := addrs[0] + hostarch.Addr(unit)
+		if err := mm.HandleUserFault(ctx, fault, hostarch.Read, 0); err != nil {
+			t.Fatal(err)
+		}
+		want := (fault &^ hostarch.Addr(unit-1)).MustToRange(unit)
+		if !as.attempt.Contains(fault) || as.attempt.Length() <= hostarch.Addr(unit) || as.local != want {
+			t.Fatalf("attempt %v, fallback %v, want normal load window %v", as.attempt, as.local, want)
+		}
+		if stats := mf.RestoreStats(); stats["views"] != 0 || stats["loaded_bytes"] != unit {
+			t.Fatalf("unexpected fallback stats: %v", stats)
+		}
+	})
+	t.Run("SharedPin", func(t *testing.T) {
+		mf := restoreFile(t)
+		as := &testSharedAS{layerAddressSpace: &layerAddressSpace{mf: mf, layers: make(map[hostarch.Addr]struct{})}}
+		mm, addrs := shared(t, mf, as)
 		mm.faultCooldown.Store(2)
 		for _, addr := range addrs {
 			if err := mm.HandleUserFault(ctx, addr, hostarch.Read, 0); err != nil {
@@ -1834,6 +1884,44 @@ func TestUnloadedPages(t *testing.T) {
 			check(t, mm, as, addr, changed, 0)
 		})
 	}
+	blockedView := func(t *testing.T, readBeforeRetry bool) {
+		mm, layers, addr := restore(t)
+		// Simulate a backing file that cannot service a partial huge
+		// page decommit by blocking revocation in a second address space.
+		other := &testSharedAS{
+			layerAddressSpace: &layerAddressSpace{mf: mm.mf, layers: make(map[hostarch.Addr]struct{})},
+			failUnmap:         true,
+		}
+		ar := (addr + 3*pageSizeAddr).MustToRange(pageSize)
+		start := fr.Start + uint64(ar.Start-addr)
+		if !mm.mf.TrySharedView(other, ar, memmap.FileRange{Start: start, End: start + pageSize}, ar.Start) {
+			t.Fatal("missing checkpoint view")
+		}
+		defer mm.mf.ForgetSharedViews(other, hostarch.AddrRange{})
+		if err := mm.Decommit(ar.Start, pageSize); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+			t.Fatalf("Decommit got %v, want ENOMEM", err)
+		}
+		if _, ok := other.layers[ar.Start]; !ok {
+			t.Fatal("blocked view disappeared")
+		}
+		other.failUnmap = false
+		if readBeforeRetry {
+			// Reading also revokes the view. Exercise both orders.
+			check(t, mm, layers, addr, hostarch.AddrRange{}, 0)
+			if _, ok := other.layers[ar.Start]; ok {
+				t.Fatal("view still mapped after reading local data")
+			}
+		}
+		if err := mm.Decommit(ar.Start, pageSize); err != nil {
+			t.Fatalf("retry: %v", err)
+		}
+		if _, ok := other.layers[ar.Start]; ok {
+			t.Fatal("view still mapped after successful decommit")
+		}
+		check(t, mm, layers, addr, ar, 0)
+	}
+	t.Run("Decommit/BlockedView/ReadFirst", func(t *testing.T) { blockedView(t, true) })
+	t.Run("Decommit/BlockedView/RetryFirst", func(t *testing.T) { blockedView(t, false) })
 	t.Run("MappingPressure", func(t *testing.T) {
 		mm, layers, addr := restore(t)
 		as := &pressureAS{AddressSpace: layers, failures: []error{unix.ENOMEM}}

@@ -2088,8 +2088,11 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 			waitNS := gohacks.Nanotime() - w.timeStart
 			log.Infof("MemoryFile(%p): awaitLoad goid %d waited %v: %v (%d bytes)", amfl.f, goid.Get(), time.Duration(waitNS), fr, fr.Length())
 		}
+		return apfl.err()
 	}
-	return apfl.err()
+	// All requested pages were resident under mu. A subsequent failure
+	// of an unrelated load cannot change the result for these pages.
+	return nil
 }
 
 func (apfl *AsyncPagesFileLoad) canEnqueue() bool {

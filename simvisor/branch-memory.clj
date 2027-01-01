@@ -22,9 +22,11 @@
     (when-not (zero? exit) (throw (ex-info "Cannot read sandbox events" {:exit exit})))
     (get-in (json/read-str out) ["data" "restore"])))
 
-(defn check-stats [rt live copy shared?]
+(defn check-boot [rt live]
   (when (restore-stats rt live)
-    (throw (ex-info "Unexpected restore counters on initial boot" {})))
+    (throw (ex-info "Unexpected restore counters on initial boot" {}))))
+
+(defn check-stats [rt copy shared?]
   (let [stats (restore-stats rt copy)]
     (doseq [k ["loaded_bytes" "waits" "wait_ns" "views" "view_bytes" "revoked_views" "revocation_failures"]]
       (when-not (nat-int? (get stats k))
@@ -83,7 +85,8 @@
             (throw (ex-info "Expected distinct branches" {})))
           (verify live initial)
           (sample rt "written" 5)
-          (check-stats rt live (first siblings) shared?)
+          (check-boot rt live)
+          (check-stats rt (first siblings) shared?)
           (doseq [[branch expected] (map vector siblings changed)]
             (verify branch expected)
             (let [snapshot (m/freeze-live! rt branch)]
@@ -114,7 +117,7 @@
   (let [snapshot (m/freeze-live! rt live)]
     (try (f snapshot) (finally (m/discard! rt snapshot)))))
 
-(defn check-descendant [rt branch seed expected]
+(defn check-descendant [rt branch seed expected shared?]
   (with-snapshot
     rt branch
     (fn [snapshot]
@@ -123,6 +126,7 @@
           (compare-step child 0 (expected 2))
           (compare-step child (+ 100 seed) (expected 3))
           (compare-step child 0 (expected 4))
+          (check-stats rt child shared?)
           (compare-step branch 0 (expected 2))
           (finally (m/end! rt child)))))))
 
@@ -133,6 +137,7 @@
                                 :mounts {"/simvisor" "/simvisor"}})]
     (try
       (let [initial (ask live 0)]
+        (check-boot rt live)
         (with-snapshot
           rt live
           (fn [root]
@@ -142,8 +147,8 @@
                 (try
                   (compare-step branch 0 (expected 0))
                   (compare-step branch seed (expected 1))
-                  (check-stats rt live branch shared?)
-                  (check-descendant rt branch seed expected)
+                  (check-stats rt branch shared?)
+                  (check-descendant rt branch seed expected shared?)
                   (compare-step live 0 initial)
                   (finally (m/end! rt branch))))
               (println "alias sequence passed" seed)))))

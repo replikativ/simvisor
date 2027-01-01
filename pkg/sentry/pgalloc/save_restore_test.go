@@ -26,6 +26,7 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -810,7 +811,9 @@ func TestIncrementalSave(t *testing.T) {
 				}
 			}
 			i := uint64(rng.Intn(numPages))
-			f.Decommit(memmap.FileRange{fr.Start + i*pageSize, fr.Start + (i+1)*pageSize})
+			if err := f.Decommit(memmap.FileRange{fr.Start + i*pageSize, fr.Start + (i+1)*pageSize}); err != nil {
+				t.Fatal(err)
+			}
 			want[i] = 0
 			name := fmt.Sprintf("%d-%d", gen, sibling)
 			next, nextContents = save(t, f, name), want
@@ -1010,7 +1013,9 @@ func TestSaveRebase(t *testing.T) {
 			i := uint64(rng.Intn(numPages))
 			pfr := memmap.FileRange{fr.Start + i*pageSize, fr.Start + (i+1)*pageSize}
 			if n%5 == 0 {
-				f.Decommit(pfr)
+				if err := f.Decommit(pfr); err != nil {
+					t.Fatal(err)
+				}
 				want[i] = 0
 				continue
 			}
@@ -1297,6 +1302,10 @@ func (s *stalledViewSpace) TryUnmap(hostarch.AddrRange) bool {
 // A delayed platform must not monopolize the loader. The writer must
 // wait for publication, and release must wait for a pending revocation.
 func TestSharedViewHandoff(t *testing.T) {
+	synctest.Test(t, testSharedViewHandoff)
+}
+
+func testSharedViewHandoff(t *testing.T) {
 	f, a, fr := viewFixture()
 	s := &stalledViewSpace{mapping: make(chan struct{}), mappedOK: make(chan struct{}), unmapping: make(chan struct{}), unmappedOK: make(chan struct{})}
 	wait := func(ch <-chan struct{}) {
@@ -1327,17 +1336,15 @@ func TestSharedViewHandoff(t *testing.T) {
 	wait(s.mapping)
 	probe()
 	revoked := make(chan struct{})
-	started := make(chan struct{})
 	go func() {
 		a.pf.mu.Lock()
-		close(started)
 		if !a.revokeViewsLocked(fr) {
 			t.Error("failed to revoke")
 		}
 		a.pf.mu.Unlock()
 		close(revoked)
 	}()
-	wait(started)
+	synctest.Wait()
 	probe()
 	select {
 	case <-s.unmapping:
@@ -1349,6 +1356,9 @@ func TestSharedViewHandoff(t *testing.T) {
 	wait(s.unmapping)
 	released := make(chan struct{})
 	go func() { f.ForgetSharedViews(s, hostarch.AddrRange{}); close(released) }()
+	// Wait until release has either returned or blocked on the platform
+	// reservation. A concurrent probe alone does not establish this.
+	synctest.Wait()
 	probe()
 	select {
 	case <-released:
@@ -1364,6 +1374,11 @@ func TestSharedViewHandoff(t *testing.T) {
 // accept a new waiter, even if the unmap succeeds.
 func TestSharedViewLoaderFailure(t *testing.T) {
 	f, a, fr := viewFixture()
+	// Keep fr unloaded so an access above it must consult the loader.
+	resident := memmap.FileRange{Start: fr.End, End: 2 * fr.End}
+	if err := f.AwaitLoad(resident); err != nil {
+		t.Fatalf("resident range before unrelated load failure: %v", err)
+	}
 	s := &stalledViewSpace{mapping: make(chan struct{}), mappedOK: make(chan struct{}), unmapping: make(chan struct{}), unmappedOK: make(chan struct{})}
 	close(s.mappedOK)
 	if !f.TrySharedView(s, hostarch.Addr(0).MustToRange(fr.Length()), fr, 0) {
@@ -1387,6 +1402,28 @@ func TestSharedViewLoaderFailure(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("queued after failure")
+	}
+	// The error is already published here. A later access to an
+	// already resident page (e.g. zeroing a preloaded partial page
+	// during truncate) must still succeed.
+	if err := f.AwaitLoad(resident); err != nil {
+		t.Fatalf("resident range after unrelated load failure: %v", err)
+	}
+}
+
+func TestDecommitBlockedView(t *testing.T) {
+	f, a, fr := viewFixture()
+	as := &testViewSpace{failUnmap: true}
+	if !f.TrySharedView(as, hostarch.Addr(0).MustToRange(fr.Length()), fr, 0) {
+		t.Fatal("map failed")
+	}
+	if err := f.Decommit(fr); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("Decommit: got %v, want ENOMEM", err)
+	}
+	a.pf.mu.Lock()
+	defer a.pf.mu.Unlock()
+	if a.viewCount != 1 || a.unloaded.SpanRange(fr) != fr.Length() {
+		t.Fatal("failed decommit lost the view or its backing")
 	}
 }
 
