@@ -208,6 +208,10 @@ type MemoryFile struct {
 	// failed async page loading.
 	asyncPageLoad atomic.Pointer[asyncMemoryFileLoad]
 
+	// Preserve counters after on-demand loading finishes without holding
+	// the loader or its checkpoint files open.
+	finalRestore atomic.Pointer[restoreStats]
+
 	// layer is the checkpoint that incremental checkpoints refer to, or nil if
 	// there is none. layer is protected by mu, and immutable.
 	layer *checkpointLayer `state:"nosave"`

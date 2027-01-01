@@ -80,32 +80,21 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 		return err
 	}
 
-	var reader pgalloc.LayerViewSpace
-	var view hostarch.AddrRange
-	var batch hostarch.AddrRange
+	var plan sharedFaultPlan
 	if shared.Length() != 0 {
-		p := pseg.ValuePtr()
-		if as, ok := mm.as.(pgalloc.LayerViewSpace); ok && !p.private && !p.needCOW && p.file == mm.mf && !p.effectivePerms.Execute {
-			window := shared.Intersect(pseg.Range())
-			if at == hostarch.Read && p.effectivePerms.Read {
-				reader = as
-				view = window
-			} else if at.Write && p.effectivePerms.Write && mm.faultCooldown.Load() == 0 {
-				batch = mm.writeStream.next(ar, window, hostarch.Addr(mm.mf.AsyncLoadUnit()))
-			}
-		}
+		plan = mm.planSharedFaultLocked(pseg, shared, ar, at)
 	}
 	mm.activeMu.DowngradeLock()
 
-	borrowed := reader != nil && mm.mf.TrySharedView(reader, view, pseg.fileRangeOf(view), addr)
-
-	// Map the faulted page into the active AddressSpace.
-	if batch.Length() != 0 {
-		err = mm.mapASRangeLocked(ctx, pseg, batch, memmap.PlatformEffectDefault, false /* allowOvermap */)
-	} else if !borrowed {
+	switch {
+	case plan.reader != nil && mm.mf.TrySharedView(plan.reader, plan.window, pseg.fileRangeOf(plan.window), addr):
+		if ctx.Killed() {
+			err = linuxerr.EINTR
+		}
+	case plan.window.Length() != 0 && plan.reader == nil:
+		err = mm.mapASRangeLocked(ctx, pseg, plan.window, memmap.PlatformEffectDefault, false /* allowOvermap */)
+	default:
 		err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
-	} else if ctx.Killed() {
-		err = linuxerr.EINTR
 	}
 	cooldown := mm.faultCooldown.Load()
 	if err != nil && linuxerr.Equals(linuxerr.ENOMEM, err) {
@@ -119,45 +108,72 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	return err
 }
 
-// sharedWriteStream recognizes consecutive write faults at the edge of
-// the previous mapping. A change of direction or a gap restarts the count.
-// A stale prediction can only change read-ahead inside the current mapping.
-type sharedWriteStream struct {
-	last    hostarch.AddrRange
-	forward bool
-	count   uint8
+// sharedFaultPlan is a hint for a single fault. Its zero value uses
+// ordinary mapping. A reader may borrow within window, falling back to
+// ordinary mapping on refusal. Without a reader, window is a local batch.
+type sharedFaultPlan struct {
+	reader pgalloc.LayerViewSpace
+	window hostarch.AddrRange
 }
 
-// next returns an empty range for normal fault handling. After four
-// consecutive windows, double the mapping size each step up to 1 MiB.
-// A strided writer can also touch these boundaries. Cap speculation to
-// bound the extra memory at the end of a run.
+// planSharedFaultLocked limits both choices to the current VMA and PMA.
+// The loader decides whether a view can actually be installed.
+//
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) planSharedFaultLocked(pseg pmaIterator, shared, page hostarch.AddrRange, at hostarch.AccessType) sharedFaultPlan {
+	p := pseg.ValuePtr()
+	if p.private || p.needCOW || p.file != mm.mf || p.effectivePerms.Execute {
+		return sharedFaultPlan{}
+	}
+	as, ok := mm.as.(pgalloc.LayerViewSpace)
+	if !ok {
+		return sharedFaultPlan{}
+	}
+	window := shared.Intersect(pseg.Range())
+	if at == hostarch.Read && p.effectivePerms.Read {
+		return sharedFaultPlan{reader: as, window: window}
+	}
+	if at.Write && p.effectivePerms.Write && mm.faultCooldown.Load() == 0 {
+		return sharedFaultPlan{window: mm.writeStream.next(page, window, hostarch.Addr(mm.mf.AsyncLoadUnit()))}
+	}
+	return sharedFaultPlan{}
+}
+
+// sharedWriteStream tracks the span of adjacent write-fault windows.
+// A stale prediction can only change read-ahead within the current mapping.
+type sharedWriteStream struct {
+	span hostarch.AddrRange
+}
+
+// next returns an empty range for ordinary fault handling. Grow the next
+// mapping up to half the contiguous span, rounded down to a load unit.
+// This leaves short bursts at the normal size. Gaps reset the span.
+// Bound speculation even for long runs of strided writes.
 func (s *sharedWriteStream) next(page, window hostarch.AddrRange, unit hostarch.Addr) hostarch.AddrRange {
 	const maxBatch = 1 << 20
 	if unit == 0 || unit >= maxBatch {
 		return hostarch.AddrRange{}
 	}
-	forward := page.Start == s.last.End
-	if s.count == 0 || !window.IsSupersetOf(s.last) || (!forward && page.End != s.last.Start) {
-		s.count = 1
-	} else if s.count > 1 && forward != s.forward {
-		s.count = 2
-	} else {
-		s.count = min(s.count+1, 7)
-	}
-	s.forward = forward
-	if s.count <= 4 {
+	forward := page.Start == s.span.End
+	if s.span.Length() == 0 || !window.IsSupersetOf(s.span) || (!forward && page.End != s.span.Start) {
 		start := page.Start &^ (unit - 1)
-		s.last = hostarch.AddrRange{max(start, window.Start), start + min(unit, window.End-start)}
+		s.span = hostarch.AddrRange{max(start, window.Start), start + min(unit, window.End-start)}
 		return hostarch.AddrRange{}
 	}
-	size := min(unit<<(s.count-4), maxBatch)
+	size := min(hostarch.Addr(s.span.Length())/2, maxBatch)
+	size = max(unit, size&^(unit-1))
+	var batch hostarch.AddrRange
 	if forward {
-		s.last = hostarch.AddrRange{page.Start, page.Start + min(window.End-page.Start, size)}
+		batch = hostarch.AddrRange{page.Start, page.Start + min(window.End-page.Start, size)}
+		s.span.End = batch.End
 	} else {
-		s.last = hostarch.AddrRange{page.End - min(page.End-window.Start, size), page.End}
+		batch = hostarch.AddrRange{page.End - min(page.End-window.Start, size), page.End}
+		s.span.Start = batch.Start
 	}
-	return s.last
+	if size == unit {
+		return hostarch.AddrRange{}
+	}
+	return batch
 }
 
 // MMap establishes a memory mapping.

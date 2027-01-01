@@ -903,6 +903,13 @@ func TestOnDemandLoadCompletes(t *testing.T) {
 			if dst.IsAsyncLoading() {
 				t.Error("MemoryFile is still loading")
 			}
+			var loaded, waits uint64
+			if loadFirst {
+				loaded, waits = uint64(hostarch.PageSize), 1
+			}
+			if got := dst.RestoreStats(); got == nil || got["loaded_bytes"] != loaded || got["waits"] != waits {
+				t.Errorf("retired counters = %v, want %d loaded bytes and %d waits", got, loaded, waits)
+			}
 		})
 	}
 }
@@ -1104,6 +1111,9 @@ func (s *testViewSpace) TryUnmap(ar hostarch.AddrRange) bool {
 
 func TestSharedView(t *testing.T) {
 	var f MemoryFile
+	if got := f.RestoreStats(); got != nil {
+		t.Fatalf("stats without restore = %v", got)
+	}
 	ps := uint64(hostarch.PageSize)
 	fr := memmap.FileRange{Start: 0, End: 4 * ps}
 	ar := hostarch.Addr(16 * ps).MustToRange(fr.Length())
@@ -1141,6 +1151,9 @@ func TestSharedView(t *testing.T) {
 	if _, err := f.MapInternal(first, hostarch.Write); !linuxerr.Equals(linuxerr.ENOMEM, err) {
 		t.Fatalf("MapInternal on failed revoke: %v", err)
 	}
+	if got := f.RestoreStats(); got["views"] != 2 || got["view_bytes"] != 2*fr.Length() || got["revoked_views"] != 0 || got["revocation_failures"] != 2 {
+		t.Fatalf("stats after unmap and failed revocations = %v", got)
+	}
 	b.failUnmap = false
 	pf.mu.Lock()
 	defer pf.mu.Unlock()
@@ -1149,6 +1162,9 @@ func TestSharedView(t *testing.T) {
 	}
 	if !amfl.revokeViewsLocked(first) || len(b.unmapped) != 1 || b.unmapped[0] != ar || len(a.unmapped) != 0 || amfl.viewCount != 0 {
 		t.Fatalf("first page invalidation a=%v b=%v", a.unmapped, b.unmapped)
+	}
+	if amfl.stats.revoked != 1 {
+		t.Errorf("revoked %d views, want 1", amfl.stats.revoked)
 	}
 }
 

@@ -50,6 +50,9 @@ type Event struct {
 // Stats is the runc specific stats structure for stability when encoding and
 // decoding stats.
 type Stats struct {
+	// Restore is present only on the sandbox root during and after an
+	// on-demand restore. The counters cover the main memory file.
+	Restore           map[string]uint64   `json:"restore,omitempty"`
 	CPU               CPU                 `json:"cpu"`
 	Memory            Memory              `json:"memory"`
 	Pids              Pids                `json:"pids"`

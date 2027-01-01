@@ -405,6 +405,8 @@ func (f *MemoryFile) TrySharedView(as LayerViewSpace, ar hostarch.AddrRange, fr 
 		return false
 	}
 	f.mapsLayers.Store(true)
+	amfl.stats.views++
+	amfl.stats.viewBytes += part.Length()
 	return true
 }
 
@@ -541,8 +543,10 @@ again:
 			close(s.busy)
 			s.busy = nil
 			if !ok {
+				amfl.stats.revokeFailures++
 				return false
 			}
+			amfl.stats.revoked += uint64(hi - lo)
 			amfl.dropViewsLocked(as, lo, hi)
 			goto again
 		}

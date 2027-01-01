@@ -1746,6 +1746,9 @@ type asyncMemoryFileLoad struct {
 	revoking   int
 	everShared atomicbitops.Bool
 
+	// stats is protected by pf.mu.
+	stats restoreStats
+
 	// lfDone is true if MemoryFile.LoadFrom() has finished inserting into
 	// unloaded. lfDone is protected by pf.mu.
 	lfDone bool
@@ -1913,6 +1916,40 @@ func (apfl *AsyncPagesFileLoad) MemoryFilesDone() {
 // failed permanently.
 func (f *MemoryFile) IsAsyncLoading() bool {
 	return f.asyncPageLoad.Load() != nil
+}
+
+// restoreStats counts completed work for one MemoryFile in one restore.
+type restoreStats struct {
+	loadedBytes, waits, waitNanos             uint64
+	views, viewBytes, revoked, revokeFailures uint64
+}
+
+// RestoreStats returns cumulative counters for on-demand restore, or nil
+// for other memory files. View bytes include aliases and repeated mappings.
+// Wait time sums concurrent waits and excludes the cost of revocation.
+func (f *MemoryFile) RestoreStats() map[string]uint64 {
+	var stats restoreStats
+	if a := f.asyncPageLoad.Load(); a != nil {
+		if !a.pf.onDemand {
+			return nil
+		}
+		a.pf.mu.Lock()
+		stats = a.stats
+		a.pf.mu.Unlock()
+	} else if final := f.finalRestore.Load(); final != nil {
+		stats = *final
+	} else {
+		return nil
+	}
+	return map[string]uint64{
+		"loaded_bytes":        stats.loadedBytes,
+		"waits":               stats.waits,
+		"wait_ns":             stats.waitNanos,
+		"views":               stats.views,
+		"view_bytes":          stats.viewBytes,
+		"revoked_views":       stats.revoked,
+		"revocation_failures": stats.revokeFailures,
+	}
 }
 
 // onDemandLoadUnit is the size of the ranges that are loaded when a page in
@@ -2478,6 +2515,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 				return
 			}
 			apfl.bytesLoaded += op.total
+			op.amfl.stats.loadedBytes += op.total
 			amfl := op.amfl
 			haveWaiters := false
 			now := int64(0)
@@ -2505,6 +2543,8 @@ func (apfl *AsyncPagesFileLoad) main() {
 							// to lock apfl.mu again in apfl.awaitLoad()
 							// (good).
 							apfl.durWaitedTotal += time.Duration(now - w.timeStart)
+							amfl.stats.waits++
+							amfl.stats.waitNanos += uint64(now - w.timeStart)
 							apfl.numWaiters--
 							if apfl.numWaiters == 0 {
 								apfl.durWaitedOne += time.Duration(now - apfl.timeStartWaiters)
@@ -2572,6 +2612,10 @@ func (amfl *asyncMemoryFileLoad) cancelWasteLoad(fr memmap.FileRange) {
 func (amfl *asyncMemoryFileLoad) retireLocked() {
 	amfl.minUnloaded.Store(math.MaxUint64)
 	amfl.pf.amfls.Remove(amfl)
+	if amfl.pf.onDemand {
+		final := amfl.stats
+		amfl.f.finalRestore.Store(&final)
+	}
 	amfl.f.asyncPageLoad.Store(nil)
 	amfl.timeline.End()
 	if amfl.doneCallback != nil {
