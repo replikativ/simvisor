@@ -84,6 +84,9 @@ verify() {
   say "verification output in $OUT"
   mkdir "$OUT/runtime"
   compile "$OUT/runtime" "$OUT/test"
+  local version
+  version=$(git describe --always --tags --exclude 'release-*-staging' --abbrev=12 --dirty)
+  "$OUT/runtime/runsc" --version | grep -Fxq "runsc version $version" || die "Expected runtime version $version"
   run_tests "$OUT/runtime" "$OUT/test"
 }
 

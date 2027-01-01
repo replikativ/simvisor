@@ -66,4 +66,16 @@ grep -q 'CONFLICT' "$tmp/log"
 test "$(git rev-parse HEAD)" = "$start"
 test -z "$(git tag -l)"
 test -z "$(git status --porcelain)"
+git switch -q -c side
+git commit -q --allow-empty -m side
+git switch -q main
+git merge -q --no-commit --no-ff side
+echo resolution > resolution
+git add resolution
+git commit -qm merged
+if bash simvisor/check-upstream.sh >"$tmp/log" 2>&1; then
+  echo "Merge-only change could be lost" >&2
+  exit 1
+fi
+grep -q 'merge commits' "$tmp/log"
 echo "Replay checks passed"

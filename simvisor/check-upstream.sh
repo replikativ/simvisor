@@ -58,13 +58,20 @@ base=$(awk 'NR==FNR {if (!($2 in tag)) tag[$2]=$1; next} $1 in tag {print tag[$1
 [[ -n $base ]] || { echo 'No upstream release on the first-parent history.' >&2; exit 1; }
 echo "Fork $head on $base. Latest upstream $latest ($target)."
 
-git clone --quiet --no-checkout --no-tags --shared . "$scratch/src"
+# Docker mounts the clone but not the source repository. Do not borrow
+# objects via alternates, or the runtime may be stamped as version 0.0.0.
+git clone --quiet --no-checkout --no-tags . "$scratch/src"
 cd "$scratch/src"
 git switch -q --detach "$head"
 git config user.name 'simVisor rebase check'
 git config user.email 'check@example.invalid'
 git fetch -q --no-tags "$upstream" "refs/tags/$base:refs/tags/$base"
 git merge-base --is-ancestor "$base" "$head"
+# range-diff omits merges. Flattening them can lose conflict resolutions.
+if [[ $(git rev-list --count --merges "$base..$head") != 0 ]]; then
+  echo 'The fork contains merge commits. Review them before replay.' >&2
+  exit 1
+fi
 if [[ $base != "$latest" ]]; then
   git fetch -q --no-tags "$upstream" "refs/tags/$latest:refs/tags/$latest"
   [[ $(git rev-parse "$latest^{commit}") == "$target" ]] || exit 1
