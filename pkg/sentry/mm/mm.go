@@ -183,6 +183,11 @@ type MemoryManager struct {
 	// locking.
 	as platform.AddressSpace `state:"nosave"`
 
+	// writeStream is a hint for the next shared write fault. It contains
+	// no references and has no effect on guest permissions.
+	// +checklocks:activeMu
+	writeStream sharedWriteStream `state:"nosave"`
+
 	// faultCooldown counts down successful faults before allowing another
 	// fault-driven eviction. It is local to this host address space.
 	faultCooldown atomicbitops.Uint32 `state:"nosave"`

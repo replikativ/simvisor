@@ -463,6 +463,9 @@ func (mm *MemoryManager) DecUsers(ctx context.Context) {
 	mm.activeMu.Lock()
 	// Make sure the AddressSpace is returned.
 	if mm.as != nil {
+		if as, ok := mm.as.(pgalloc.LayerViewSpace); ok {
+			mm.mf.ForgetSharedViews(as, hostarch.AddrRange{})
+		}
 		mm.as.Release()
 		mm.as = nil
 	}

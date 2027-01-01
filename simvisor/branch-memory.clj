@@ -40,11 +40,11 @@
   (let [copy (m/continue-live! rt machine)]
     (try (verify copy expected) (finally (m/end! rt copy)))))
 
-(defn trial [rt]
-  (let [live (m/start-live! rt {:rootfs "/" :command ["python3" "/test/keeps.py"]
+(defn trial [rt guest mounts]
+  (let [live (m/start-live! rt {:rootfs "/" :command ["python3" guest]
                                 :account "trial" :reseed :same
                                 :env {"MB" 64 "PYTHONDONTWRITEBYTECODE" 1}
-                                :mounts {(str (System/getProperty "user.dir") "/test/ableger") "/test"}})
+                                :mounts mounts})
         copies (atom [])]
     (try
       (let [initial (ask live "sum")
@@ -80,4 +80,9 @@
 (let [rt (m/open-runtime {:runsc (System/getenv "RUNSC") :store "/tmp/branches"
                           :cgroup (System/getenv "CGROUP") :incremental? true
                           :flags ["--ignore-cgroups" "--platform=systrap"]})]
-  (try (trial rt) (finally (m/close-runtime! rt) (shutdown-agents))))
+  (try
+    (trial rt "/test/keeps.py" {(str (System/getProperty "user.dir") "/test/ableger") "/test"})
+    (when (System/getenv "CHECK_SHARED_VIEWS")
+      (trial (update rt :flags conj "--experimental-shared-checkpoint-views=adaptive")
+             "/simvisor/shared-memory.py" {"/simvisor" "/simvisor"}))
+    (finally (m/close-runtime! rt) (shutdown-agents))))

@@ -111,3 +111,18 @@ func TestDoNotAddNewFlagsToAllowlist(t *testing.T) {
 		t.Errorf("Cannot add new boolean flags to allowlist")
 	}
 }
+
+func TestSharedViewPolicy(t *testing.T) {
+	var p SharedViewPolicy
+	if p.Enabled() {
+		t.Fatal("non-local default")
+	}
+	for _, key := range []string{"adaptive", "local"} {
+		if err := p.Set(key); err != nil || p.String() != key || p.Enabled() != (key == "adaptive") {
+			t.Errorf("incorrect policy for %q: %v, %v", key, p, err)
+		}
+	}
+	if p.Set("read") == nil {
+		t.Error("accepted unknown policy")
+	}
+}
