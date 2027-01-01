@@ -1980,10 +1980,10 @@ type SharedViewPolicy int
 
 // SharedViewPolicy values.
 const (
-	// SharedLocal loads local backing on the first access.
-	SharedLocal SharedViewPolicy = iota
 	// SharedAdaptive maps checkpoint views and batches sequential writes.
-	SharedAdaptive
+	SharedAdaptive SharedViewPolicy = iota
+	// SharedLocal loads local backing on the first access.
+	SharedLocal
 )
 
 // Set implements flag.Value.
@@ -2007,11 +2007,14 @@ func (p *SharedViewPolicy) Get() any { return *p }
 
 // String implements flag.Value.
 func (p SharedViewPolicy) String() string {
-	return [...]string{"local", "adaptive"}[p]
+	return [...]string{SharedAdaptive: "adaptive", SharedLocal: "local"}[p]
 }
 
-// Enabled reports whether to use adaptive shared memory restore.
-func (p SharedViewPolicy) Enabled() bool { return p == SharedAdaptive }
+// UseSharedCheckpointViews reports whether the pages loader may borrow
+// checkpoint mappings. Only systrap supports revoking these mappings.
+func (c *Config) UseSharedCheckpointViews(onDemand bool) bool {
+	return onDemand && c.Platform == "systrap" && c.SharedCheckpointViews == SharedAdaptive
+}
 
 // RestoreSpecValidationPolicy dictates how spec validation should be handled.
 type RestoreSpecValidationPolicy int
