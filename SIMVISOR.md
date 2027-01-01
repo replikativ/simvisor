@@ -95,9 +95,11 @@ including shared anonymous memory.
     pin or file operation needs local backing, the loader first removes
     overlapping views in this sandbox. Processes in the sandbox see the
     same changes. Other restores keep their own state.
-    After consecutive write faults, the next mapping can cover half the
-    contiguous span so far, rounded down to a load unit and capped at
-    1 MiB. Short runs use ordinary mapping. A gap restarts the prediction.
+    A write fault at either edge of a run can extend the mapping by
+    half the span so far, rounded down to a load unit and capped at
+    1 MiB per fault. The span includes speculative pages, so a single
+    write at the opposite edge of a long run can also load up to 1 MiB.
+    Short runs use ordinary mapping. A gap restarts the prediction.
 
 For example, to try this on a workload with many readers and sparse writes,
 use `runsc --experimental-shared-checkpoint-views=adaptive restore --on-demand`
@@ -119,7 +121,9 @@ loading finishes. They cover the sandbox's main memory file.
     Concurrent waits overlap. These times exclude revocation.
 *   `views` and `view_bytes` count successful shared checkpoint mappings.
     Aliases and repeated mappings count again, so these numbers cannot
-    tell how much memory was saved. Check account usage for that.
+    tell how much memory was saved. Compare the host cgroup's
+    `memory.current` or Ableger's held bytes across runs. Guest memory
+    usage can include pages the sandbox has not yet loaded.
 *   `revoked_views` counts mappings removed to establish local backing.
     `revocation_failures` counts failed requests to remove those mappings.
 

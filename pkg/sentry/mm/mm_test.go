@@ -2207,6 +2207,18 @@ func TestSharedWriteStream(t *testing.T) {
 			}
 		}
 	}
+	t.Run("both edges", func(t *testing.T) {
+		var s sharedWriteStream
+		for _, i := range []hostarch.Addr{8, 9, 10, 11, 12, 14, 17, 21} {
+			s.next((i * u).MustToRange(pageSize), w, u)
+		}
+		// The forward run covered [8u, 27u). A write just below
+		// its other edge also continues this span, up to the cap.
+		page := (8*u - pageSizeAddr).MustToRange(pageSize)
+		if got, want := s.next(page, w, u), (hostarch.AddrRange{0, 8 * u}); got != want {
+			t.Errorf("opposite edge: got %v, want %v", got, want)
+		}
+	})
 	var s sharedWriteStream
 	for i := hostarch.Addr(0); i < 16; i += 2 {
 		if got := s.next((i * u).MustToRange(pageSize), w, u); got.Length() != 0 {
