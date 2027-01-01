@@ -45,11 +45,14 @@
   (io/file (:machines rt) (:id machine) "image" name))
 
 (defn image-size [rt machine]
-  (.length (image rt machine "pages.img")))
+  (let [size (.length (image rt machine "pages.img"))]
+    (when (zero? size)
+      (throw (ex-info "Missing or empty pages.img" {:machine (:id machine)})))
+    size))
 
 (defn check-increment [rt parent snapshot]
   (let [size (image-size rt snapshot)]
-    (when-not (and (< 0 size (image-size rt parent))
+    (when-not (and (< size (image-size rt parent))
                    (java.nio.file.Files/isSameFile
                     (.toPath (image rt parent "pages.img"))
                     (.toPath (image rt snapshot "base_0.img"))))
@@ -86,11 +89,13 @@
           (verify live initial)
           (sample rt "written" 5)
           (check-boot rt live)
-          (check-stats rt (first siblings) shared?)
           (doseq [[branch expected] (map vector siblings changed)]
+            (when (:incremental? rt) (check-stats rt branch shared?))
             (verify branch expected)
             (let [snapshot (m/freeze-live! rt branch)]
-              (check-increment rt root snapshot)
+              (if (:incremental? rt)
+                (check-increment rt root snapshot)
+                (println "child image bytes" (image-size rt snapshot)))
               (verify-restore rt snapshot expected)))
           (verify-restore rt root initial)
           (verify live initial)
@@ -154,16 +159,24 @@
               (println "alias sequence passed" seed)))))
       (finally (m/end! rt live)))))
 
-(let [rt (m/open-runtime {:runsc (System/getenv "RUNSC") :store "/tmp/branches"
-                          :cgroup (System/getenv "CGROUP") :incremental? true
-                          :flags ["--ignore-cgroups" "--platform=systrap"]})]
+(let [mode (System/getenv "COMPARE_SHARED")
+      local-flag "--experimental-shared-checkpoint-views=local"
+      rt (m/open-runtime {:runsc (System/getenv "RUNSC") :store "/tmp/branches"
+                          :cgroup (System/getenv "CGROUP") :incremental? (not= mode "full")
+                          :flags (cond-> ["--ignore-cgroups" "--platform=systrap"]
+                                   (= mode "local") (conj local-flag))})]
   (try
-    (trial rt "/test/keeps.py" {(str (System/getProperty "user.dir") "/test/ableger") "/test"} false)
-    (when (System/getenv "CHECK_SHARED_VIEWS")
-      (trial rt "/simvisor/shared-memory.py" {"/simvisor" "/simvisor"} true)
-      (println "Checking shared aliases with the default policy")
-      (sequence-trial rt [1 2 3 4] true)
-      (println "Checking shared aliases with checkpoint views disabled")
-      (sequence-trial (update rt :flags conj "--experimental-shared-checkpoint-views=local")
-                      [1 2 3 4] false))
+    (case mode
+      ("full" "local" "adaptive")
+      (trial rt "/simvisor/shared-memory.py" {"/simvisor" "/simvisor"} (= mode "adaptive"))
+
+      nil
+      (do
+        (trial rt "/test/keeps.py" {(str (System/getProperty "user.dir") "/test/ableger") "/test"} false)
+        (when (System/getenv "CHECK_SHARED_VIEWS")
+          (trial rt "/simvisor/shared-memory.py" {"/simvisor" "/simvisor"} true)
+          (println "Checking shared aliases with the default policy")
+          (sequence-trial rt [1 2 3 4] true)
+          (println "Checking shared aliases with checkpoint views disabled")
+          (sequence-trial (update rt :flags conj local-flag) [1 2 3 4] false))))
     (finally (m/close-runtime! rt) (shutdown-agents))))
