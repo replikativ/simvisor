@@ -429,7 +429,8 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 				}
 				oldpma := pseg.ValuePtr()
 				takesOwnership := (at.Write || forPin) && oldpma.needCOW && oldpma.private
-				if takesOwnership && mm.mf.TracksChanges() {
+				trackWrite := takesOwnership && mm.mf.TracksChanges()
+				if trackWrite {
 					// isPMACopyOnWriteLocked() may mark all of the pma as
 					// changed, so limit it as when copying.
 					ownAR := pseg.Range().Intersect(copyOnWriteRange(vma, ar))
@@ -449,7 +450,10 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 							panic(fmt.Sprintf("pma %v needs to be copied for writing, but is not readable: %v", pseg.Range(), oldpma))
 						}
 					}
-					copyAR := pseg.Range().Intersect(copyOnWriteRange(vma, ar)) // unchanged if isolated above
+					copyAR := pseg.Range().Intersect(copyOnWriteRange(vma, ar))
+					if trackWrite {
+						copyAR = checkpointCopyRange(copyAR, ar)
+					}
 					// Get internal mappings from the pma to copy from.
 					ims, err := pseg.getInternalMappingsLocked(copyAR)
 					if err != nil {
@@ -648,6 +652,27 @@ func copyOnWriteRange(vma *vma, ar hostarch.AddrRange) hostarch.AddrRange {
 		// Hugepage-align the range to be copied, for the same reasons as for
 		// private anonymous allocations.
 		return hugepageAligned(ar)
+	}
+}
+
+// checkpointCopyRange limits speculative copying of shared private pages.
+// Moving even unchanged pages to new offsets makes them part of the next
+// incremental checkpoint. Keep any narrower limits imposed by copyOnWriteRange
+// and by on-demand loading.
+func checkpointCopyRange(copyAR, ar hostarch.AddrRange) hostarch.AddrRange {
+	const batch = 256 << 10
+	switch {
+	case copyAR.IsHugePageAligned():
+		// The first write to an intact huge page may be the only one.
+		return copyAR.Intersect(alignedTo(ar, 16<<10))
+	case copyAR.Start%batch == 0 && copyAR.End%batch == 0 && (ar.Start == copyAR.Start || ar.End == copyAR.End):
+		// A write at a batch boundary suggests a forward or backward
+		// scan. Bound speculation even for large, partially mapped
+		// huge pages since a short burst can cross a boundary too.
+		return copyAR.Intersect(alignedTo(ar, 1<<20))
+	default:
+		// Batch scattered writes to a split range without copying it all.
+		return copyAR.Intersect(alignedTo(ar, batch))
 	}
 }
 
